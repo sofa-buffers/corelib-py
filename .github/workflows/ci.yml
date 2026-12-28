@@ -99,7 +99,8 @@ jobs:
         # promises on macOS and Windows. Ten legs instead of eighteen, and the
         # gap that actually bit is closed.
         include:
-          - { os: ubuntu-latest, python: '3.9' }
+          # setup-python has no 3.9 build for Ubuntu 26.04 and later.
+          - { os: ubuntu-24.04, python: '3.9' }
           - { os: ubuntu-latest, python: '3.10' }
           - { os: ubuntu-latest, python: '3.11' }
           - { os: ubuntu-latest, python: '3.12' }
