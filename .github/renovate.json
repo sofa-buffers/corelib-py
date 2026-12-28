@@ -11,6 +11,17 @@
       ],
       "matchCurrentValue": "24.04",
       "enabled": false
+    },
+    {
+      "description": "The build-floor job is there for the oldest Python this package supports.",
+      "matchManagers": [
+        "github-actions"
+      ],
+      "matchDepNames": [
+        "python"
+      ],
+      "matchCurrentValue": "3.9",
+      "enabled": false
     }
   ]
 }
