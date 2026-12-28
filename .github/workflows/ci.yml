@@ -1,6 +1,10 @@
 name: CI
 
 on:
+  # A new compiler, runtime or runner image can break this library without a
+  # commit here, so the whole pipeline also runs every Monday.
+  schedule:
+    - cron: "30 4 * * 1"
   push:
     branches: [main]
   pull_request:
@@ -106,10 +110,12 @@ jobs:
           - { os: ubuntu-latest, python: '3.12' }
           - { os: ubuntu-latest, python: '3.13' }
           - { os: ubuntu-latest, python: '3.14' }
+          # 3.x is the newest release, whatever that is on the day of the run.
+          - { os: ubuntu-latest, python: '3.x' }
           - { os: macos-latest, python: '3.9' }
-          - { os: macos-latest, python: '3.14' }
+          - { os: macos-latest, python: '3.x' }
           - { os: windows-latest, python: '3.9' }
-          - { os: windows-latest, python: '3.14' }
+          - { os: windows-latest, python: '3.x' }
     steps:
       - uses: actions/checkout@v7
 
@@ -117,6 +123,7 @@ jobs:
         uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.python }}
+          check-latest: true
           cache: 'pip'
 
       - name: Install package and tooling
@@ -154,6 +161,40 @@ jobs:
         env:
           SOFAB_PUREPYTHON: '1'
           SOFAB_REQUIRE_ENGINE: python
+        run: pytest
+
+  build-floor:
+    name: Oldest build requirements
+    needs: [lint]
+    # setup-python has no 3.9 build for Ubuntu 26.04 and later.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.9'
+
+      - name: Build with the minimum versions pyproject.toml declares
+        # A normal install resolves the newest ones, so nothing else would notice
+        # a minimum that no longer works.
+        run: |
+          python -m pip install tomli
+          python - <<'PY' > floor.txt
+          import re, tomli
+          for req in tomli.load(open("pyproject.toml", "rb"))["build-system"]["requires"]:
+              name, floor = re.match(r"([\w-]+)>=([\d.]+)", req).groups()
+              print(f"{name}=={floor}")
+          PY
+          cat floor.txt
+          python -m pip install -r floor.txt pytest
+          python -m pip install --no-build-isolation .
+
+      - name: Test (native engine)
+        env:
+          SOFAB_REQUIRE_ENGINE: native
         run: pytest
 
   fallback:

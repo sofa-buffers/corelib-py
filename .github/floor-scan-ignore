@@ -1,0 +1,5 @@
+# Fixed only in setuptools releases that need Python 3.10, and this package still
+# supports 3.9. Neither is reachable by building it: the first is about what an
+# sdist made on macOS leaves out, the second about installing legacy wheels.
+setuptools@78.1.1 GHSA-h35f-9h28-mq5c
+setuptools@78.1.1 GHSA-xmj3-9gf7-h52w

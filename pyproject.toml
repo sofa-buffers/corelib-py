@@ -12,7 +12,12 @@
 # well-formed table from the same sources. Excluded by exact version rather than
 # capped below 3.3, so a fixed 3.3.1 is picked up without another release here —
 # and if it is not fixed there, CI says so.
-requires = ["setuptools>=61", "wheel", "Cython>=3.0,!=3.3.0"]
+#
+# The minimums are the oldest versions that work and that Python 3.9 can install:
+# setuptools 78.1.1 is the first without the known remote-code-execution
+# advisories, and Cython 3.0 cannot translate the module at all. The
+# `build-floor` CI job builds with exactly these.
+requires = ["setuptools>=78.1.1", "Cython>=3.1.0,!=3.3.0"]
 build-backend = "setuptools.build_meta"
 
 [project]
