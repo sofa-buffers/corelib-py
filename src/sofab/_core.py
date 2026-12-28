@@ -16,9 +16,22 @@ the plain ``struct`` path (their conversion is exact and never quiets).
 from __future__ import annotations
 
 import struct
+import sys
 from array import array as _array
 from codecs import utf_8_decode as _utf8_decode
-from typing import Any
+from typing import Any, Callable
+
+# ``text(view, "utf-8")``: the strict decode of a string payload. ``str`` itself on
+# CPython, which reads the buffer without a copy. PyPy's ``str(view, "utf-8")``
+# lets lone surrogates through (its ``codecs`` does not), and a string carrying
+# one has to be refused (MESSAGE_SPEC §8).
+text: Callable[[Any, str], str] = str
+if sys.implementation.name == "pypy":
+
+    def _pypy_text(view: Any, _encoding: str) -> str:
+        return _utf8_decode(view, "strict", True)[0]
+
+    text = _pypy_text
 
 _F32 = struct.Struct("<f")
 _F64 = struct.Struct("<d")

@@ -343,7 +343,7 @@ def test_the_container_extends_to_the_index_in_one_pass(h):
     that for free — appending is amortised O(1) — and the point of the case is
     to notice if the helper ever stops using it.
     """
-    import tracemalloc
+    tracemalloc = pytest.importorskip("tracemalloc")  # PyPy has none
 
     span = 1 << 14
 

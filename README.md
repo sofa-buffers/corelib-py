@@ -31,7 +31,8 @@ runs, with or without a C compiler.
 
 ### Requirements
 
-Python 3.9 or newer (CPython or PyPy); CI runs 3.9–3.15. The optional native
+Python 3.9 or newer (CPython or PyPy); CI runs CPython 3.9–3.15 and
+PyPy. The optional native
 accelerator additionally needs a C compiler and Cython, both build-time only.
 
 ### Dependencies

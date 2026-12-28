@@ -26,14 +26,14 @@ storage — so the difference between the two is a number and not a claim.
 
 from __future__ import annotations
 
-import tracemalloc
-
 import pytest
 from vectors import DECODER_ENGINES as DECODERS
 from vectors import ENCODER_ENGINES as ENCODERS
 from vectors import NO_CAPS, capped
 
 from sofab import MAX_DEPTH, Binding, Status, Visitor
+
+tracemalloc = pytest.importorskip("tracemalloc")  # PyPy has none
 
 SMALL = 1 << 10
 LARGE = 1 << 20

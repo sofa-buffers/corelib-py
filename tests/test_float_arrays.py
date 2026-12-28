@@ -157,7 +157,7 @@ def test_does_not_mutate_its_arguments() -> None:
 
 
 def test_int_outside_the_double_range_is_refused() -> None:
-    with pytest.raises(struct.error):
+    with pytest.raises((struct.error, OverflowError)):  # CPython, PyPy
         eq([10**400], [1.0])
 
 

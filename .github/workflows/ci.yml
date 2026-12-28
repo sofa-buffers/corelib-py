@@ -198,18 +198,24 @@ jobs:
         run: pytest
 
   fallback:
-    name: Pure-Python fallback install (no native build)
+    name: Pure-Python fallback install (no native build, ${{ matrix.python }})
     needs: [lint]
     runs-on: ubuntu-latest
     # ~15-20 s: no compile, one pytest run.
     timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        # PyPy gets no wheel, and this is the engine it runs.
+        python: ['3.x', 'pypy3.11']
     steps:
       - uses: actions/checkout@v7
 
       - name: Set up Python
         uses: actions/setup-python@v7
         with:
-          python-version: '3.15'
+          python-version: ${{ matrix.python }}
+          check-latest: true
           cache: 'pip'
 
       - name: Install without the native accelerator

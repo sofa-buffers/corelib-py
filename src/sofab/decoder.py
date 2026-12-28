@@ -1989,7 +1989,7 @@ class Decoder:
         self._pos = end
         self._pending = None  # committed once the payload is in hand (§5.2)
         try:
-            return str(self._bufview[pos:end], "utf-8")
+            return _core.text(self._bufview[pos:end], "utf-8")
         except UnicodeDecodeError as exc:
             raise SofaDecodeError("invalid UTF-8 in string field") from exc
 
@@ -2126,7 +2126,7 @@ class Decoder:
                 self._pos = end
                 self._pending = None  # committed once the payload is in hand
                 try:
-                    text = str(self._bufview[pos:end], "utf-8")
+                    text = _core.text(self._bufview[pos:end], "utf-8")
                 except UnicodeDecodeError as exc:
                     raise SofaDecodeError("invalid UTF-8 in string field") from exc
                 visitor.on_string(fid, text)
