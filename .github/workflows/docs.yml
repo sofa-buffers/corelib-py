@@ -23,7 +23,7 @@ concurrency:
 
 jobs:
   build:
-    name: Build API docs
+    name: Build
     runs-on: ubuntu-latest
     # ~30 s: install plus sphinx-apidoc plus sphinx-build.
     timeout-minutes: 10
@@ -52,7 +52,7 @@ jobs:
           path: site
 
   deploy:
-    name: Deploy to GitHub Pages
+    name: Deploy
     needs: build
     runs-on: ubuntu-latest
     # ~10 s: the Pages deployment API call.
