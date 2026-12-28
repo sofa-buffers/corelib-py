@@ -8,7 +8,7 @@ in [`README.md`](./README.md); this file is about getting a release onto PyPI.
 - **One sdist.** The from-source path: pip compiles the accelerator from
   `_speedups.pyx` (Cython is declared in `build-system.requires`), and
   `setup.py` degrades to a working pure-Python install if there is no compiler.
-- **42 wheels** — CPython 3.9–3.14 × {manylinux, musllinux} × {x86_64, aarch64},
+- **49 wheels** — CPython 3.9–3.15 × {manylinux, musllinux} × {x86_64, aarch64},
   macOS {x86_64, arm64}, Windows AMD64 — each with the accelerator already
   compiled in, so a user needs no toolchain at all.
 
@@ -81,7 +81,7 @@ Three layers, each answering a question the one before it cannot:
    `MANIFEST.in`; only an install proves the sdist *builds*. Each wheel is tested
    the same way by cibuildwheel, on the interpreter it was built for.
 2. **The upload** — after publishing, `pip install sofa-buffers-corelib==<version>`
-   from PyPI on Linux, macOS and Windows × Python 3.9 and 3.14 (the boundaries
+   from PyPI on Linux, macOS and Windows × Python 3.9 and 3.15 (the boundaries
    `requires-python` promises), asserting version and `IMPL == "native"`.
 3. **The set** — a per-platform job cannot see whether the *other* platforms'
    wheels were uploaded. `verify-file-set` diffs what PyPI serves against exactly
