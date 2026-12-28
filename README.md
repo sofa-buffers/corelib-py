@@ -31,7 +31,7 @@ runs, with or without a C compiler.
 
 ### Requirements
 
-Python 3.9 or newer (CPython or PyPy); CI runs 3.9–3.14. The optional native
+Python 3.9 or newer (CPython or PyPy); CI runs 3.9–3.15. The optional native
 accelerator additionally needs a C compiler and Cython, both build-time only.
 
 ### Dependencies
@@ -80,7 +80,7 @@ Force the pure-Python path with `SOFAB_PUREPYTHON=1`.
 
 Released wheels ship the accelerator already compiled, so a plain
 `pip install sofa-buffers-corelib` gets the native engine without a toolchain
-wherever a wheel exists: CPython 3.9–3.14 on Linux (glibc and musl, x86-64 and
+wherever a wheel exists: CPython 3.9–3.15 on Linux (glibc and musl, x86-64 and
 ARM64), macOS Intel and Apple Silicon, and Windows x86-64. Anywhere else pip builds the sdist, which
 compiles the accelerator if a C compiler is present and installs the pure-Python
 engine if not.
