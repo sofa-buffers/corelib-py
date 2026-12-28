@@ -175,7 +175,7 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@v7
         with:
-          python-version: '3.9'
+          python-version: '3.15'
 
       - name: Build with the minimum versions pyproject.toml declares
         # A normal install resolves the newest ones, so nothing else would notice
