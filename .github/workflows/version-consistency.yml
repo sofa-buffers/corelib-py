@@ -22,7 +22,7 @@ concurrency:
 
 jobs:
   check-versions:
-    name: Check versions against the tag
+    name: Check versions
     runs-on: ubuntu-latest
     # ~30 s: checkout, install, two comparisons.
     timeout-minutes: 10
