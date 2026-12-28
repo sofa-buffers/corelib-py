@@ -23,7 +23,6 @@ taken. This file covers the two hooks that close that: ``on_string_begin`` and
 from __future__ import annotations
 
 import array
-import tracemalloc
 
 import pytest
 from vectors import DECODER_ENGINES as DECODERS
@@ -38,6 +37,8 @@ from sofab import (
     SofaDecodeError,
     Visitor,
 )
+
+tracemalloc = pytest.importorskip("tracemalloc")  # PyPy has none
 
 TEXT = "héllo wörld " * 8  # multi-byte, so bytes != characters
 

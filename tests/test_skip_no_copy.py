@@ -22,11 +22,12 @@ too, since the no-copy path is where an off-by-one would land.
 
 from __future__ import annotations
 
-import tracemalloc
 from typing import Any, Callable
 
 import pytest
 from vectors import ENGINE_PAIRS, NO_CAPS, Binding, Recorder, Status, walk
+
+tracemalloc = pytest.importorskip("tracemalloc")  # PyPy has none
 
 ENGINES = pytest.mark.parametrize(("Encoder", "Decoder"), ENGINE_PAIRS)
 

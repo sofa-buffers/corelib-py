@@ -30,13 +30,13 @@ sized by the wire, which is exactly the allocation §6.2.1 is about.
 
 from __future__ import annotations
 
-import tracemalloc
-
 import pytest
 from vectors import DECODER_ENGINES as ENGINES
 from vectors import ROOMY_REASSEMBLY, Recorder, Status, bound, walk
 
 from sofab import ARRAY_MAX, FIXLEN_MAX, Binding, Encoder, SofaArgumentError, SofaLimitError
+
+tracemalloc = pytest.importorskip("tracemalloc")  # PyPy has none
 
 # The issue's own message: a 100-byte blob at id 7 the handler does not want,
 # with a cap of 10 -- and a plain field on either side of it, so a skip that
