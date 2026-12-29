@@ -311,6 +311,10 @@ cdef extern from *:
     bint _IsLongLike "PyLong_Check" (PyObject*) noexcept
     bint _IsFloat "PyFloat_CheckExact" (PyObject*) noexcept
     double _AsDouble "PyFloat_AS_DOUBLE" (PyObject*) noexcept
+    # The element pointers of a list, for a loop that runs no Python code: read
+    # through PyList_GET_ITEM, they would be fetched again after every store.
+    ctypedef struct PyListObject:
+        PyObject** ob_item
     # Range-checked conversions that report failure by return value instead of a
     # pending OverflowError. See __sofab_u64 below.
     bint _ToU64 "__sofab_u64" (PyObject*, uint64_t*) noexcept
@@ -389,6 +393,14 @@ cdef extern from *:
     static void __sofab_store8(unsigned char *p, uint64_t w) {
         memcpy(p, &w, 8);
     }
+
+    static uint32_t __sofab_load4(const unsigned char *p) {
+        uint32_t w; memcpy(&w, p, 4); return w;
+    }
+
+    static void __sofab_store4(unsigned char *p, uint32_t w) {
+        memcpy(p, &w, 4);
+    }
     """
     int __SOFAB_SWAR
     uint64_t __SOFAB_MSBS
@@ -396,8 +408,21 @@ cdef extern from *:
     uint64_t __sofab_spread7(uint64_t) noexcept nogil
     uint64_t __sofab_load8(const unsigned char*) noexcept nogil
     void __sofab_store8(unsigned char*, uint64_t) noexcept nogil
+    uint32_t __sofab_load4(const unsigned char*) noexcept nogil
+    void __sofab_store4(unsigned char*, uint32_t) noexcept nogil
     int __sofab_bitlen(uint64_t) noexcept nogil
     int __sofab_ctz(uint64_t) noexcept nogil
+
+cdef extern from *:
+    # Whether at least one of two doubles is a NaN. The array writers ask it for
+    # two elements at a time: one unordered comparison answers for both, which
+    # measured fewer instructions per element than testing the bits of each.
+    # setup.py keeps -ffast-math from removing that comparison.
+    """
+    #include <math.h>
+    #define __sofab_nan2(a, b)  isunordered(a, b)
+    """
+    bint __sofab_nan2(double, double) noexcept nogil
 
 cdef extern from *:
     # --- Field attributes as *slot* descriptors ------------------------------
@@ -1131,6 +1156,19 @@ cdef inline PyObject* _elem(list seq, Py_ssize_t i) except NULL:
         raise SofaArgumentError("array shrank while it was being encoded")
     return PyList_GET_ITEM(seq, i)
 
+cdef int _check_float_run(list seq, Py_ssize_t start, Py_ssize_t count) except -1:
+    # The ``_elem`` guard for a run of floats, which are read with no conversion
+    # and so need their type checked again as well. Only for a list that foreign
+    # code (a flush sink, an ``__index__``) may have changed since _as_float_list
+    # scanned it.
+    cdef Py_ssize_t i
+    if start + count > PyList_GET_SIZE(seq):
+        raise SofaArgumentError("array shrank while it was being encoded")
+    for i in range(start, start + count):
+        if not _IsFloat(PyList_GET_ITEM(seq, i)):
+            raise SofaArgumentError("array changed while it was being encoded")
+    return 0
+
 cdef inline list _as_float_list(object values):
     # A float array is packed straight into the output buffer, so every element
     # must already be a float before the first byte is written: a ``__float__``
@@ -1149,6 +1187,10 @@ cdef inline list _as_float_list(object values):
 # =============================================================================
 # Encoder
 # =============================================================================
+
+# From this many elements on, packing four floats per pass repays the extra call.
+cdef enum:
+    _LONG_FLOAT_RUN = 128
 
 cdef class Encoder:
     """Native encoder — see :class:`sofab.encoder.Encoder` for the full contract.
@@ -1187,6 +1229,9 @@ cdef class Encoder:
     # the sink took the buffer (installed a replacement, whose offset is the new
     # cursor) or merely copied it and returned (resume at 0) -- CORELIB_PLAN S5.1.
     cdef uint64_t _installs
+    # Whether foreign code (a sink, a writer) may have run since a float array
+    # writer scanned its list: that code can change the list.
+    cdef bint _sink_ran
     cdef object _flush_sink
     # shared
     cdef object _writer
@@ -1411,6 +1456,8 @@ cdef class Encoder:
             self._writer.write(view)
         else:
             self._flush_sink(view)
+        # After the call, which may itself have written a float array.
+        self._sink_ran = True
         if self._installs == installs:
             # The sink copied, so the buffer is ours again. The short slice goes;
             # the kept one stays for the next flush. Either way _fixed_view
@@ -1655,9 +1702,9 @@ cdef class Encoder:
 
     @cython.always_allow_keywords(True)
     def write_float32_bits(self, object field_id, object bits):
-        # S6.5: an fp32 written from its raw wire bits, verbatim -- no float is
-        # constructed, so nothing can quiet a signaling NaN on the way out.
-        # Mirrors sofab.encoder.Encoder.write_float32_bits.
+        # An fp32 written from its raw wire bits: no float is constructed, and
+        # the bits go out as they are unless they are a NaN, which has one
+        # encoding (S6.5). Mirrors sofab.encoder.Encoder.write_float32_bits.
         cdef unsigned char buf[4]
         cdef uint64_t raw
         cdef object value
@@ -1672,10 +1719,7 @@ cdef class Encoder:
         except SofaError as exc:
             self._fail(exc)
             return
-        buf[0] = <unsigned char>(raw & 0xFF)
-        buf[1] = <unsigned char>((raw >> 8) & 0xFF)
-        buf[2] = <unsigned char>((raw >> 16) & 0xFF)
-        buf[3] = <unsigned char>((raw >> 24) & 0xFF)
+        _store_f32(_canonical_f32(<uint32_t>raw), buf)
         self._write_fixlen_raw(field_id, buf, 4, _ST_FP32)
 
     def write_float64(self, object field_id, double value):
@@ -2059,10 +2103,13 @@ cdef class Encoder:
 
     @cython.always_allow_keywords(True)
     def write_float32_array_bits(self, object field_id, object payload, count=None):
-        # The array half of write_float32_bits (S6.5): the payload goes out
-        # exactly as it came off the wire. Mirrors the pure engine.
+        # The array half of write_float32_bits: the payload goes out as one block
+        # unless it holds a NaN, and element by element, each NaN canonical, if
+        # it does (S6.5). Mirrors the pure engine.
         cdef Py_buffer view
-        cdef Py_ssize_t n, have
+        cdef Py_ssize_t n, have, i
+        cdef const unsigned char* p
+        cdef unsigned char elem[4]
         if not self._begin():
             return
         try:
@@ -2081,8 +2128,13 @@ cdef class Encoder:
                 self._array_header(field_id, _WT_ARRAY_FIXLEN, have)
                 # S4.8: the fixlen_word is always present, empty array included.
                 self._emit_varint((<uint64_t>4 << 3) | <uint64_t>_ST_FP32)
-                if n:
-                    self._put(<const unsigned char*>view.buf, <size_t>n)
+                p = <const unsigned char*>view.buf
+                if _f32_payload_has_nan(p, have):
+                    for i in range(have):
+                        _store_f32(_canonical_f32(_load_f32(p + i * 4)), elem)
+                        self._put(elem, 4)
+                elif n:
+                    self._put(p, <size_t>n)
             finally:
                 PyBuffer_Release(&view)
         except SofaError as exc:
@@ -2093,40 +2145,68 @@ cdef class Encoder:
         if not self._begin():
             return 0
         cdef list seq
-        cdef Py_ssize_t count, i
+        cdef Py_ssize_t count
         cdef unsigned char* region
-        cdef double d
         try:
             seq = _as_float_list(values)
             count = PyList_GET_SIZE(seq)
             _check_cap(count, cap)
+            # A cap that is not a plain int may have run foreign code as well.
+            self._sink_ran = cap is not None and not _IsLong(<PyObject*>cap)
             self._array_header(field_id, _WT_ARRAY_FIXLEN, count)
             # §4.8: the fixlen_word is ALWAYS emitted (even for an empty array),
             # then the packed payload (zero bytes when empty).
             self._emit_varint((<uint64_t>elem_size << 3) | <uint64_t>subtype)
             if count == 0:
                 return 0
-            # Pack the whole payload straight into the output buffer when it
-            # fits in the room left; otherwise element by element, which drains
-            # as it goes (and may cross into a buffer the sink installs).
-            if self._cursor + <size_t>(count * elem_size) <= self._fixed_cap:
+            # A short payload goes straight into the output buffer when it fits
+            # in the room left.
+            if not _IsLong(<PyObject*>field_id):
+                self._sink_ran = True       # so may its __index__
+            if (count < _LONG_FLOAT_RUN and not self._sink_ran
+                    and self._cursor + <size_t>(count * elem_size) <= self._fixed_cap):
                 region = self._fixed_ptr + self._cursor
                 if elem_size == 4:
-                    for i in range(count):
-                        _pack_f32(_AsDouble(PyList_GET_ITEM(seq, i)), region + i * 4)
+                    _pack_f32_list(seq, 0, count, region)
                 else:
-                    for i in range(count):
-                        _pack_f64(_AsDouble(PyList_GET_ITEM(seq, i)), region + i * 8)
+                    _pack_f64_list(seq, 0, count, region)
                 self._cursor += <size_t>(count * elem_size)
             else:
-                if elem_size == 4:
-                    for i in range(count):
-                        self._put_f32(_AsDouble(PyList_GET_ITEM(seq, i)))
-                else:
-                    for i in range(count):
-                        self._put_f64(_AsDouble(PyList_GET_ITEM(seq, i)))
+                self._put_float_list(seq, count, elem_size)
         except SofaError as exc:
             self._fail(exc)
+        return 0
+
+    cdef int _put_float_list(self, list seq, Py_ssize_t count, int elem_size) except -1:
+        # A long payload, or one the room left cannot hold, packed as many
+        # elements at a time as fit. An element that does not fit goes through
+        # _put, which splits it across a drain (and may cross into a buffer the
+        # sink installs). Once a drain has run foreign code, each run is checked
+        # again before it is packed.
+        cdef Py_ssize_t i = 0, j, run
+        cdef unsigned char* region
+        while i < count:
+            run = <Py_ssize_t>(self._fixed_cap - self._cursor) // elem_size
+            if run > count - i:
+                run = count - i
+            if self._sink_ran:
+                _check_float_run(seq, i, run if run > 0 else 1)
+            if run > 0:
+                region = self._fixed_ptr + self._cursor
+                if elem_size == 4:
+                    j = _pack_f32_fours(seq, i, run, region)
+                    _pack_f32_list(seq, i + j, run - j, region + j * 4)
+                else:
+                    j = _pack_f64_fours(seq, i, run, region)
+                    _pack_f64_list(seq, i + j, run - j, region + j * 8)
+                self._cursor += <size_t>(run * elem_size)
+                i += run
+            else:
+                if elem_size == 4:
+                    self._put_f32(_AsDouble(PyList_GET_ITEM(seq, i)))
+                else:
+                    self._put_f64(_AsDouble(PyList_GET_ITEM(seq, i)))
+                i += 1
         return 0
 
     cdef inline int _put_f32(self, double value) except -1:
@@ -2208,38 +2288,160 @@ cdef class Encoder:
 
 # --- float pack/unpack (always little-endian, endian-independent) ------------
 
-cdef inline void _pack_f32(double value, unsigned char* out) noexcept nogil:
-    cdef float f
-    cdef uint32_t bits
-    cdef uint64_t dbits
-    # A hardware fp64->fp32 narrowing quiets a signaling NaN (sets the mantissa
-    # is-quiet bit), which §4.6 forbids: every float payload, NaN included, must
-    # round-trip bit-for-bit. For a NaN, narrow the raw bits by hand so the sign,
-    # payload, and signaling bit survive; non-NaN values narrow exactly via cast.
-    if value != value:  # NaN — only a NaN is unequal to itself
-        memcpy(&dbits, &value, 8)
-        # Top 23 mantissa bits of the fp64 (>> 29) become the fp32 mantissa,
-        # keeping sign (bit 63->31) and the is-quiet bit (bit 51->22).
-        bits = (<uint32_t>(dbits >> 63) << 31) | <uint32_t>0x7F800000 | \
-               <uint32_t>((dbits >> 29) & <uint64_t>0x007FFFFF)
-        if (bits & <uint32_t>0x007FFFFF) == 0:
-            # Payload lived only in the dropped low bits; keep it a (quiet) NaN
-            # rather than letting it collapse to inf.
-            bits |= <uint32_t>0x00400000
-    else:
-        f = <float>value
-        memcpy(&bits, &f, 4)
+# A little-endian host (__SOFAB_SWAR) moves the whole word: compilers do not
+# reliably merge the byte-by-byte form back into one store.
+
+cdef inline void _store_f32(uint32_t bits, unsigned char* out) noexcept nogil:
+    if __SOFAB_SWAR:
+        __sofab_store4(out, bits)
+        return
     out[0] = <unsigned char>(bits & 0xFF)
     out[1] = <unsigned char>((bits >> 8) & 0xFF)
     out[2] = <unsigned char>((bits >> 16) & 0xFF)
     out[3] = <unsigned char>((bits >> 24) & 0xFF)
 
+cdef inline void _store_f64(uint64_t bits, unsigned char* out) noexcept nogil:
+    cdef int i
+    if __SOFAB_SWAR:
+        __sofab_store8(out, bits)
+        return
+    for i in range(8):
+        out[i] = <unsigned char>((bits >> (8 * i)) & 0xFF)
+
+cdef inline uint32_t _load_f32(const unsigned char* p) noexcept nogil:
+    if __SOFAB_SWAR:
+        return __sofab_load4(p)
+    return (<uint32_t>p[0]) | (<uint32_t>p[1] << 8) | \
+           (<uint32_t>p[2] << 16) | (<uint32_t>p[3] << 24)
+
+# §4.6 gives NaN one encoding, so every NaN is written as the canonical one,
+# whatever its sign, kind or payload; every other value keeps its exact bits.
+# One value is tested on its bits as an integer.
+
+cdef inline uint32_t _canonical_f32(uint32_t bits) noexcept nogil:
+    if (bits & <uint32_t>0x7FFFFFFF) > <uint32_t>0x7F800000:
+        return <uint32_t>0x7FC00000
+    return bits
+
+cdef inline void _pack_f32(double value, unsigned char* out) noexcept nogil:
+    cdef float f = <float>value
+    cdef uint32_t bits
+    memcpy(&bits, &f, 4)
+    _store_f32(_canonical_f32(bits), out)
+
 cdef inline void _pack_f64(double value, unsigned char* out) noexcept nogil:
     cdef uint64_t bits
     memcpy(&bits, &value, 8)
-    cdef int i
-    for i in range(8):
-        out[i] = <unsigned char>((bits >> (8 * i)) & 0xFF)
+    if (bits & <uint64_t>0x7FFFFFFFFFFFFFFF) > <uint64_t>0x7FF0000000000000:
+        bits = <uint64_t>0x7FF8000000000000
+    _store_f64(bits, out)
+
+cdef inline void _put_plain_f32(double value, unsigned char* out) noexcept nogil:
+    # _pack_f32 for a value known not to be a NaN.
+    cdef float f = <float>value
+    cdef uint32_t bits
+    memcpy(&bits, &f, 4)
+    _store_f32(bits, out)
+
+cdef inline void _pack_f32_list(list seq, Py_ssize_t start, Py_ssize_t count,
+                                unsigned char* out) noexcept:
+    # ``count`` elements from ``start`` on. ``seq`` holds exact floats only
+    # (_as_float_list). Two elements per pass: see __sofab_nan2.
+    cdef PyObject** item = (<PyListObject*>seq).ob_item + start
+    cdef Py_ssize_t i = 0
+    cdef double a, b
+    while i < count - 1:
+        a = _AsDouble(item[i])
+        b = _AsDouble(item[i + 1])
+        if __sofab_nan2(a, b):
+            _pack_f32(a, out + i * 4)
+            _pack_f32(b, out + i * 4 + 4)
+        else:
+            _put_plain_f32(a, out + i * 4)
+            _put_plain_f32(b, out + i * 4 + 4)
+        i += 2
+    if i < count:
+        _pack_f32(_AsDouble(item[i]), out + i * 4)
+
+cdef inline Py_ssize_t _pack_f32_fours(list seq, Py_ssize_t start, Py_ssize_t count,
+                                       unsigned char* out) noexcept:
+    # The whole groups of four of a run; returns how many elements that is.
+    cdef PyObject** item = (<PyListObject*>seq).ob_item + start
+    cdef Py_ssize_t i = 0
+    cdef double a, b, c, d
+    while i < count - 3:
+        a = _AsDouble(item[i])
+        b = _AsDouble(item[i + 1])
+        c = _AsDouble(item[i + 2])
+        d = _AsDouble(item[i + 3])
+        if __sofab_nan2(a, b) or __sofab_nan2(c, d):
+            _pack_f32(a, out + i * 4)
+            _pack_f32(b, out + i * 4 + 4)
+            _pack_f32(c, out + i * 4 + 8)
+            _pack_f32(d, out + i * 4 + 12)
+        else:
+            _put_plain_f32(a, out + i * 4)
+            _put_plain_f32(b, out + i * 4 + 4)
+            _put_plain_f32(c, out + i * 4 + 8)
+            _put_plain_f32(d, out + i * 4 + 12)
+        i += 4
+    return i
+
+cdef inline void _put_plain_f64(double value, unsigned char* out) noexcept nogil:
+    cdef uint64_t bits
+    memcpy(&bits, &value, 8)
+    _store_f64(bits, out)
+
+cdef inline void _pack_f64_list(list seq, Py_ssize_t start, Py_ssize_t count,
+                                unsigned char* out) noexcept:
+    cdef PyObject** item = (<PyListObject*>seq).ob_item + start
+    cdef Py_ssize_t i = 0
+    cdef double a, b
+    while i < count - 1:
+        a = _AsDouble(item[i])
+        b = _AsDouble(item[i + 1])
+        if __sofab_nan2(a, b):
+            _pack_f64(a, out + i * 8)
+            _pack_f64(b, out + i * 8 + 8)
+        else:
+            _put_plain_f64(a, out + i * 8)
+            _put_plain_f64(b, out + i * 8 + 8)
+        i += 2
+    if i < count:
+        _pack_f64(_AsDouble(item[i]), out + i * 8)
+
+cdef inline Py_ssize_t _pack_f64_fours(list seq, Py_ssize_t start, Py_ssize_t count,
+                                       unsigned char* out) noexcept:
+    cdef PyObject** item = (<PyListObject*>seq).ob_item + start
+    cdef Py_ssize_t i = 0
+    cdef double a, b, c, d
+    while i < count - 3:
+        a = _AsDouble(item[i])
+        b = _AsDouble(item[i + 1])
+        c = _AsDouble(item[i + 2])
+        d = _AsDouble(item[i + 3])
+        if __sofab_nan2(a, b) or __sofab_nan2(c, d):
+            _pack_f64(a, out + i * 8)
+            _pack_f64(b, out + i * 8 + 8)
+            _pack_f64(c, out + i * 8 + 16)
+            _pack_f64(d, out + i * 8 + 24)
+        else:
+            _put_plain_f64(a, out + i * 8)
+            _put_plain_f64(b, out + i * 8 + 8)
+            _put_plain_f64(c, out + i * 8 + 16)
+            _put_plain_f64(d, out + i * 8 + 24)
+        i += 4
+    return i
+
+cdef inline bint _f32_payload_has_nan(const unsigned char* p,
+                                      Py_ssize_t count) noexcept nogil:
+    # No early exit, so the compiler can vectorise it: adding 0x007FFFFF carries
+    # into bit 31 for a NaN and for nothing else.
+    cdef uint32_t seen = 0
+    cdef Py_ssize_t i
+    for i in range(count):
+        seen |= (_load_f32(p + i * 4) & <uint32_t>0x7FFFFFFF) + <uint32_t>0x007FFFFF
+    return (seen >> 31) != 0
 
 cdef inline double _unpack_f32(const unsigned char* p) noexcept nogil:
     cdef uint32_t bits = (<uint32_t>p[0]) | (<uint32_t>p[1] << 8) | \
@@ -2247,11 +2449,11 @@ cdef inline double _unpack_f32(const unsigned char* p) noexcept nogil:
     cdef float f
     cdef uint64_t dbits
     cdef double d
-    # A hardware fp32->fp64 widening quiets a signaling NaN; §4.6 forbids any
-    # normalization. For a NaN, widen the raw bits by hand: the 23-bit fp32
-    # mantissa (top bit = is-quiet) maps to the top 23 bits of the fp64 mantissa
-    # (<< 29), so the signaling bit and payload survive the trip through a
-    # Python float. Non-NaN values widen exactly via the cast below.
+    # Any NaN is accepted and delivered as a NaN (§6.5), here with the received
+    # bits: a hardware fp32->fp64 widening would quiet a signaling one, so a NaN
+    # is widened by hand. The 23-bit fp32 mantissa (top bit = is-quiet) maps to
+    # the top 23 bits of the fp64 mantissa (<< 29). Every other value widens
+    # exactly via the cast below.
     if (bits & <uint32_t>0x7F800000) == <uint32_t>0x7F800000 and \
        (bits & <uint32_t>0x007FFFFF):
         dbits = (<uint64_t>(bits >> 31) << 63) | (<uint64_t>0x7FF << 52) | \
@@ -2959,7 +3161,7 @@ cdef class Decoder:
             type(visitor).on_string_begin is not _BASE_ON_STRING_BEGIN)
         self._wants_farray_begin = (
             type(visitor).on_float_array_begin is not _BASE_ON_FARRAY_BEGIN)
-        # S6.5's raw fp32 channel, opt-in by override -- see the pure engine.
+        # The raw fp32 channel, opt-in by override -- see the pure engine.
         self._wants_f32_bits = (
             type(visitor).on_float32_bits is not _BASE_ON_F32_BITS)
         self._wants_f32_array_bits = (
@@ -3579,8 +3781,8 @@ cdef class Decoder:
         return _unpack_f32(self._take_fixlen_ptr(4))
 
     cdef object _float32_bits(self):
-        # The raw little-endian wire bits of the pending fp32, as an int -- no
-        # float on the way, so nothing can quiet a signaling NaN (S6.5).
+        # The raw little-endian wire bits of the pending fp32, as an int, with no
+        # float on the way.
         cdef const unsigned char* p
         cdef uint32_t bits
         if self._pk != _PEND_FIXLEN or self._pend_subtype != _ST_FP32:
@@ -3768,8 +3970,8 @@ cdef class Decoder:
         return out
 
     cdef int _visit_farray_bits(self, object visitor, object fid) except -1:
-        # Hand an fp32 array's payload over as raw wire bytes (S6.5's array
-        # half). Nothing is decoded and nothing sized by the wire is allocated:
+        # Hand an fp32 array's payload over as raw wire bytes. Nothing is
+        # decoded and nothing sized by the wire is allocated:
         # the payload is passed through the callback, which is S6.7's second
         # route -- the bytes are the caller's own input and stop being valid
         # when the callback returns. The view is *released* on the way out, so
@@ -4755,8 +4957,7 @@ cdef class Decoder:
         elif t == _WT_FIXLEN:
             if st == _ST_FP32:
                 if self._wants_f32_bits:
-                    # S6.5: a bit-exact consumer takes the wire bits, never the
-                    # widened value.
+                    # The handler asked for the wire bits instead of the value.
                     visitor.on_float32_bits(fid, self._float32_bits())
                 else:
                     visitor.on_float32(fid, self._float32())

@@ -1,123 +1,442 @@
-"""fp32/fp64 NaN payloads round-trip bit-for-bit (issue #49, Crucible F-0031).
+"""NaN has one encoding on the wire; every other float keeps its exact bits.
 
-CORELIB_PLAN / MESSAGE_SPEC §4.6: float payloads are stored as raw IEEE-754
-little-endian bytes, so every value — including ``±0``, ``±inf`` and ``NaN`` —
-round-trips **bit-for-bit**. The corelib never inspects or normalizes the value;
-there is no signaling-NaN carve-out, so a *signaling* NaN must survive like any
-other payload.
+CORELIB_PLAN §4.6: an encoder writes **every** NaN, whatever its sign, kind
+(quiet or signaling) or payload, as the canonical one -- ``0x7FC00000`` for fp32,
+``0x7FF8000000000000`` for fp64 -- at a scalar and at every array element. A
+decoder accepts every NaN pattern and delivers a NaN, so a non-canonical one is
+normalized away on re-encode. ``±0``, ``±inf``, subnormals and every other finite
+value round-trip bit for bit.
 
-The regression: an fp32 value is carried through a Python ``float`` (a C
-``double``), and a hardware fp32<->fp64 conversion *quiets* a signaling NaN — it
-sets the mantissa is-quiet bit, turning ``0x7F800001`` into ``0x7FC00001``. These
-tests pin the exact wire bytes so any re-normalization is caught, on whichever
-engine (native/pure) is active.
+The shared vectors carry no NaN (JSON has none), so this is the suite §6.5 asks
+for. It compares wire bytes, never floats with ``==``, and runs every writer of
+every engine that is available: each public method that can put a float payload on
+the wire appears in ``SCALAR_WRITERS`` or ``ARRAY_WRITERS`` below.
 """
 
 from __future__ import annotations
 
+import array
 import struct
 
 import pytest
 from vectors import DECODER_ENGINES as DECODERS
 from vectors import ENCODER_ENGINES as ENCODERS
-from vectors import NO_CAPS, Status, capped, values
+from vectors import NO_CAPS, Status, capped
 
-from sofab import Decoder, Encoder, SofaArgumentError, Visitor
-from sofab._core import _unpack_f32_bits, unpack_f32
+from sofab import Binding, Encoder, SofaArgumentError, Visitor
+from sofab._core import _RAW_WINDOW, _unpack_f32_bits, unpack_f32
 
-# We must feed the corelib the *literal* payload bytes: struct.unpack("<f", ...)
-# would itself quiet a signaling NaN before the library ever sees it (that
-# widening is exactly the bug). So we build a real single-field frame and splice
-# the raw payload into its trailing bytes (the fixlen payload is last on the
-# wire), then let the corelib's own decoder recover the value.
+CANONICAL = {4: bytes.fromhex("0000c07f"), 8: bytes.fromhex("000000000000f87f")}
 
-
-def _f32_frame(hexbits: str) -> bytes:
-    enc = Encoder()
-    enc.write_float32(7, 0.0)
-    return enc.getvalue()[:-4] + bytes.fromhex(hexbits)
-
-
-def _f64_frame(hexbits: str) -> bytes:
-    enc = Encoder()
-    enc.write_float64(3, 0.0)
-    return enc.getvalue()[:-8] + bytes.fromhex(hexbits)
-
-
-def _f32_encode_hex(hexbits: str) -> str:
-    """decode ``hexbits`` (4 LE bytes) -> float -> re-encode; return payload hex.
-
-    This is the exact decode -> re-encode round-trip the §4.6 oracle checks.
-    """
-    out = Encoder()
-    out.write_float32(7, values(Decoder, _f32_frame(hexbits))[0][2])
-    return out.getvalue()[-4:].hex()
-
-
-def _f64_encode_hex(hexbits: str) -> str:
-    """decode ``hexbits`` (8 LE bytes) -> float -> re-encode; return payload hex."""
-    out = Encoder()
-    out.write_float64(3, values(Decoder, _f64_frame(hexbits))[0][2])
-    return out.getvalue()[-8:].hex()
-
-
-# fp32 payloads that must survive decode -> re-encode unchanged. The signaling
-# NaN is the F-0031 finding; the rest guard the neighbours the fix must not
-# disturb (quiet NaN, negative NaN, ±inf, and ordinary values).
-FP32_PAYLOADS = {
-    "sNaN 0x7F800001": "0100807f",
-    "sNaN hi payload 0x7FFFFFFF": "ffff7f7f",
-    "qNaN 0x7FC00001": "0100c07f",
-    "neg qNaN 0xFFC00000": "0000c0ff",
-    "+inf 0x7F800000": "0000807f",
-    "-inf 0xFF800000": "000080ff",
-    "1.0 0x3F800000": "0000803f",
-    "-0.0 0x80000000": "00000080",
+#: Every kind of NaN §6.5 names, as bit patterns.
+F32_NANS = {
+    "canonical": 0x7FC00000,
+    "negative": 0xFFC00000,
+    "quiet, payload": 0x7FC00001,
+    "quiet, negative, full payload": 0xFFFFFFFF,
+    "signaling, lowest bit": 0x7F800001,
+    "signaling, highest bit": 0x7FA00000,
+    "signaling, full payload": 0x7FBFFFFF,
+    "signaling, negative": 0xFF800001,
+}
+F64_NANS = {
+    "canonical": 0x7FF8000000000000,
+    "negative": 0xFFF8000000000000,
+    "quiet, payload": 0x7FF8000000000001,
+    "quiet, negative, full payload": 0xFFFFFFFFFFFFFFFF,
+    "signaling, low word only": 0x7FF0000000000001,
+    "signaling, low word full": 0x7FF00000FFFFFFFF,
+    "signaling, high word only": 0x7FF0000100000000,
+    "signaling, highest bit": 0x7FF4000000000000,
+    "signaling, negative": 0xFFF0000000000001,
+    # What a narrowing to fp32 keeps and what it drops: bit 29 is the lowest
+    # payload bit fp32 has, and a payload below it narrows to an all-zero
+    # mantissa, which would be an infinity.
+    "signaling, lowest bit fp32 keeps": 0x7FF0000020000000,
+    "signaling, all bits fp32 drops": 0x7FF000001FFFFFFF,
 }
 
-# fp64 NaNs — the issue reports fp64 signaling NaN already round-trips; pin it so
-# it stays that way.
-FP64_PAYLOADS = {
-    "sNaN 0x7FF0000000000001": "0100000000f0ff7f",
-    "qNaN 0x7FF8000000000001": "0100000000f8ff7f",
+#: The values next to a NaN whose bits must not change, ``±inf`` above all: they
+#: differ from a NaN in the mantissa only.
+F32_EXACT = {
+    "+0": 0x00000000,
+    "-0": 0x80000000,
+    "+inf": 0x7F800000,
+    "-inf": 0xFF800000,
+    "smallest subnormal": 0x00000001,
+    "largest subnormal, negative": 0x807FFFFF,
+    "largest finite": 0x7F7FFFFF,
+    "largest finite, negative": 0xFF7FFFFF,
+    "1.5": 0x3FC00000,
+}
+F64_EXACT = {
+    "+0": 0x0000000000000000,
+    "-0": 0x8000000000000000,
+    "+inf": 0x7FF0000000000000,
+    "-inf": 0xFFF0000000000000,
+    "smallest subnormal": 0x0000000000000001,
+    "largest subnormal, negative": 0x800FFFFFFFFFFFFF,
+    "largest finite": 0x7FEFFFFFFFFFFFFF,
+    "largest finite, negative": 0xFFEFFFFFFFFFFFFF,
+    "1.5": 0x3FF8000000000000,
 }
 
-
-@pytest.mark.parametrize("name,hexbits", list(FP32_PAYLOADS.items()), ids=list(FP32_PAYLOADS))
-def test_fp32_payload_roundtrips_bit_for_bit(name, hexbits):
-    assert _f32_encode_hex(hexbits) == hexbits, f"{name} was normalized"
+NANS = {4: F32_NANS, 8: F64_NANS}
+EXACT = {4: F32_EXACT, 8: F64_EXACT}
 
 
-@pytest.mark.parametrize("name,hexbits", list(FP64_PAYLOADS.items()), ids=list(FP64_PAYLOADS))
-def test_fp64_payload_roundtrips_bit_for_bit(name, hexbits):
-    assert _f64_encode_hex(hexbits) == hexbits, f"{name} was normalized"
+def _raw(bits: int, width: int) -> bytes:
+    return bits.to_bytes(width, "little")
 
 
-def test_fp32_signaling_nan_in_fixlen_array():
-    # The materialized element walk (raw-bits oracle) must preserve a signaling
-    # NaN inside an fp32 array, not just a scalar field. Splice the literal
-    # element payloads into a real array frame (see _f32_frame for why).
-    payloads = list(FP32_PAYLOADS.values())
-    enc = Encoder()
-    enc.write_float32_array(2, [0.0] * len(payloads))
-    frame = enc.getvalue()[: -4 * len(payloads)] + bytes.fromhex("".join(payloads))
-
-    got = values(Decoder, frame)[0][2]
-
-    out = Encoder()
-    out.write_float32_array(2, got)
-    reencoded = out.getvalue()[-4 * len(payloads):].hex()
-    assert reencoded == "".join(payloads)
+def _double(bits: int) -> float:
+    """The Python float with this fp64 bit pattern, NaN payload included."""
+    value: float = struct.unpack("<d", _raw(bits, 8))[0]
+    return value
 
 
-def test_f_0031_reproduce_wire_roundtrips():
-    # The exact message from issue #49: nested.f32 = 0x7F800001 (wire 01 00 80 7f).
-    # A structural decode -> re-encode must reproduce the input byte-for-byte.
+def _frame(payload: bytes, width: int) -> bytes:
+    """A scalar float field with id 7, by hand: header, fixlen_word, payload."""
+    return bytes([7 << 3 | 2, width << 3 | (width == 8)]) + payload
+
+
+def _array_frame(payload: bytes, width: int) -> bytes:
+    """A float array field with id 7, by hand: header, count, fixlen_word, payload."""
+    count = len(payload) // width
+    word = []
+    while count > 0x7F:
+        word.append(count & 0x7F | 0x80)
+        count >>= 7
+    word.append(count)
+    return bytes([7 << 3 | 5, *word, width << 3 | (width == 8)]) + payload
+
+
+def _is_nan_pattern(raw: bytes, width: int) -> bool:
+    bits = int.from_bytes(raw, "little")
+    inf = 0x7F800000 if width == 4 else 0x7FF0000000000000
+    return bits & ((1 << (8 * width - 1)) - 1) > inf
+
+
+def _canonicalized(payload: bytes, width: int) -> bytes:
+    """What an encoder has to make of these element bytes."""
+    return b"".join(
+        CANONICAL[width] if _is_nan_pattern(e, width) else e
+        for e in (payload[i : i + width] for i in range(0, len(payload), width))
+    )
+
+
+def _wire(enc_cls, write, *, size: int | None = None) -> bytes:
+    """What ``write(encoder)`` puts on the wire, through a buffer of ``size``."""
+    if size is None:
+        enc = enc_cls()
+        write(enc)
+        return enc.getvalue()
+    out = bytearray()
+    enc = enc_cls.over_buffer(bytearray(size), 0, out.extend)
+    write(enc)
+    enc.flush()
+    return bytes(out)
+
+
+#: Every public writer of one float, as ``write(enc, value)``.
+SCALAR_WRITERS = {
+    "write_float32": (4, lambda e, v: e.write_float32(7, v)),
+    "write_float64": (8, lambda e, v: e.write_float64(7, v)),
+}
+#: Every public writer of a float array that takes values.
+ARRAY_WRITERS = {
+    "write_float32_array": (4, lambda e, v: e.write_float32_array(7, v)),
+    "write_float32_array_bounded": (
+        4, lambda e, v: e.write_float32_array_bounded(7, v, len(v))),
+    "write_float64_array": (8, lambda e, v: e.write_float64_array(7, v)),
+    "write_float64_array_bounded": (
+        8, lambda e, v: e.write_float64_array_bounded(7, v, len(v))),
+}
+
+each_encoder = pytest.mark.parametrize("enc_cls", ENCODERS)
+each_decoder = pytest.mark.parametrize("dec_cls", DECODERS)
+each_width = pytest.mark.parametrize("width", [4, 8])
+each_scalar_writer = pytest.mark.parametrize("writer", list(SCALAR_WRITERS))
+each_array_writer = pytest.mark.parametrize("writer", list(ARRAY_WRITERS))
+#: The default encoder, then the smallest buffer there is, one that splits every
+#: element, and one a single fp64 just fits.
+each_buffer = pytest.mark.parametrize("size", [None, 1, 3, 8])
+
+
+def _exact_doubles(width: int) -> list[float]:
+    """The values of ``EXACT[width]`` as Python floats."""
+    fmt = "<f" if width == 4 else "<d"
+    return [struct.unpack(fmt, _raw(b, width))[0] for b in EXACT[width].values()]
+
+
+# --- encode -------------------------------------------------------------------
+
+
+@each_encoder
+@each_scalar_writer
+@each_buffer
+@pytest.mark.parametrize("name", list(F64_NANS))
+def test_a_scalar_nan_is_written_as_the_canonical_one(name, size, writer, enc_cls):
+    width, write = SCALAR_WRITERS[writer]
+    wire = _wire(enc_cls, lambda e: write(e, _double(F64_NANS[name])), size=size)
+    assert wire == _frame(CANONICAL[width], width)
+
+
+@each_encoder
+@each_scalar_writer
+@each_buffer
+def test_every_other_scalar_keeps_its_exact_bits(size, writer, enc_cls):
+    width, write = SCALAR_WRITERS[writer]
+    for value, bits in zip(_exact_doubles(width), EXACT[width].values()):
+        wire = _wire(enc_cls, lambda e, v=value: write(e, v), size=size)
+        assert wire == _frame(_raw(bits, width), width), hex(bits)
+
+
+class _Sub(float):
+    """A float subclass that hides what it holds from ``==`` and ``!=``."""
+
+    __hash__ = None  # type: ignore[assignment]
+
+    def __eq__(self, other):
+        return True
+
+    def __ne__(self, other):
+        return False
+
+
+class _HasFloat:
+    """Not a float: compares by identity, so ``v != v`` is false for a NaN too."""
+
+    def __init__(self, value):
+        self._value = value
+
+    def __float__(self):
+        return self._value
+
+
+@each_encoder
+@pytest.mark.parametrize("wrap", [_Sub, _HasFloat])
+def test_a_nan_in_a_float_like_object_is_canonical_too(wrap, enc_cls):
+    nan = _double(F64_NANS["signaling, negative"])
+    for width, write in SCALAR_WRITERS.values():
+        assert _wire(enc_cls, lambda e, w=write: w(e, wrap(nan))) == _frame(
+            CANONICAL[width], width)
+        one = struct.pack("<f" if width == 4 else "<d", 1.5)
+        assert _wire(enc_cls, lambda e, w=write: w(e, wrap(1.5))) == _frame(one, width)
+    for width, write in ARRAY_WRITERS.values():
+        assert _wire(enc_cls, lambda e, w=write: w(e, [wrap(nan)])) == _array_frame(
+            CANONICAL[width], width)
+
+
+@each_encoder
+@each_array_writer
+@each_buffer
+def test_every_array_element_is_canonical_or_exact(size, writer, enc_cls):
+    """Each NaN between two values that must not change, and each of those next
+    to a NaN on both sides."""
+    width, write = ARRAY_WRITERS[writer]
+    exact = list(zip(_exact_doubles(width), EXACT[width].values()))
+    elems, payload = [], b""
+    for i, bits in enumerate(list(F64_NANS.values()) * 2):
+        value, value_bits = exact[i % len(exact)]
+        elems += [value, _double(bits)]
+        payload += _raw(value_bits, width) + CANONICAL[width]
+    wire = _wire(enc_cls, lambda e: write(e, elems), size=size)
+    assert wire == _array_frame(payload, width)
+
+
+@each_encoder
+@each_array_writer
+def test_a_nan_is_found_at_every_position_of_every_length(writer, enc_cls):
+    """Both parities and both ends: an engine may look at elements in pairs or
+    blocks. The long arrays pass the encoder's scratch buffer. Two NaNs, as the
+    first one narrows to the canonical fp32 NaN with no check at all."""
+    width, write = ARRAY_WRITERS[writer]
+    nans = [_double(F64_NANS[k]) for k in
+            ("signaling, low word only", "quiet, negative, full payload")]
+    one = struct.pack("<f" if width == 4 else "<d", 1.5)
+    lengths = [(n, range(n)) for n in range(1, 10)]
+    lengths += [(n, (0, 1, 2, 3, 64, n - 2, n - 1)) for n in (128, 129, 999)]
+    for n, positions in lengths:
+        for at in positions:
+            expected = _array_frame(one * at + CANONICAL[width] + one * (n - at - 1), width)
+            for nan in nans:
+                elems = [1.5] * n
+                elems[at] = nan
+                for size in (None, 9000):
+                    wire = _wire(enc_cls, lambda e, v=elems: write(e, v), size=size)
+                    assert wire == expected, (n, at)
+
+
+@each_encoder
+@each_array_writer
+def test_an_array_without_a_nan_keeps_its_exact_bits(writer, enc_cls):
+    """Infinities of both signs and magnitudes whose sum overflows, which a check
+    that adds the elements up must not take for a NaN."""
+    width, write = ARRAY_WRITERS[writer]
+    elems = _exact_doubles(width) * 20
+    payload = b"".join(_raw(b, width) for b in EXACT[width].values()) * 20
+    for size in (None, 9000, 1):
+        assert _wire(enc_cls, lambda e: write(e, elems), size=size) == _array_frame(payload, width)
+
+
+@each_encoder
+def test_a_nan_next_to_an_fp32_overflow(enc_cls):
+    """A magnitude past fp32 becomes an infinity, and the NaN beside it stays the
+    canonical one."""
+    elems = [1e300, _double(F64_NANS["negative"]), -1e300, 1.5]
+    wire = _wire(enc_cls, lambda e: e.write_float32_array(7, elems))
+    assert wire == _array_frame(bytes.fromhex("0000807f 0000c07f 000080ff 0000c03f"), 4)
+
+
+@each_encoder
+@each_array_writer
+def test_the_callers_list_is_left_alone(writer, enc_cls):
+    _width, write = ARRAY_WRITERS[writer]
+    elems = [_double(b) for b in F64_NANS.values()]
+    write(enc_cls(), elems)
+    assert [struct.pack("<d", v) for v in elems] == [_raw(b, 8) for b in F64_NANS.values()]
+
+
+# --- encode, from raw fp32 bits -------------------------------------------------
+
+
+@each_encoder
+@each_buffer
+def test_raw_scalar_bits_are_canonical_or_exact(size, enc_cls):
+    for bits in (*F32_NANS.values(), *F32_EXACT.values()):
+        raw = _raw(bits, 4)
+        wire = _wire(enc_cls, lambda e, b=bits: e.write_float32_bits(7, b), size=size)
+        assert wire == _frame(_canonicalized(raw, 4), 4), hex(bits)
+
+
+@each_encoder
+@each_buffer
+@pytest.mark.parametrize("kind", [bytes, bytearray, memoryview])
+def test_a_raw_array_payload_is_canonical_or_exact(kind, size, enc_cls):
+    exact = list(F32_EXACT.values())
+    payload = b"".join(
+        _raw(exact[i % len(exact)], 4) + _raw(bits, 4)
+        for i, bits in enumerate(list(F32_NANS.values()) * 2)
+    )
+    given = kind(payload)
+    wire = _wire(enc_cls, lambda e: e.write_float32_array_bits(7, given), size=size)
+    assert wire == _array_frame(_canonicalized(payload, 4), 4)
+    assert bytes(given) == payload, "the caller's buffer must not be written to"
+
+
+@each_encoder
+def test_a_nan_is_found_at_every_position_of_a_raw_payload(enc_cls):
+    one, nan = _raw(0x3FC00000, 4), _raw(F32_NANS["signaling, lowest bit"], 4)
+    window = _RAW_WINDOW // 4  # elements the pure engine looks at per pass
+    lengths = [(n, range(n)) for n in range(1, 10)]
+    lengths += [
+        (n, (0, window - 1, window, n - 1)) for n in (window + 1, 2 * window, 2 * window + 3)
+    ]
+    for n, positions in lengths:
+        for at in positions:
+            payload = one * at + nan + one * (n - at - 1)
+            wire = _wire(enc_cls, lambda e, p=payload: e.write_float32_array_bits(7, p))
+            assert wire == _array_frame(_canonicalized(payload, 4), 4), (n, at)
+
+
+@each_encoder
+def test_a_raw_payload_without_a_nan_goes_out_as_it_is(enc_cls):
+    payload = b"".join(_raw(b, 4) for b in F32_EXACT.values()) * 40
+    for size in (None, 9000, 1):
+        wire = _wire(enc_cls, lambda e: e.write_float32_array_bits(7, payload), size=size)
+        assert wire == _array_frame(payload, 4)
+
+
+# --- decode, then re-encode -----------------------------------------------------
+
+
+class _Rewriter(Visitor):
+    """Writes back every float it is handed."""
+
+    def __init__(self, enc) -> None:
+        self.enc = enc
+        self.seen: list[float] = []
+
+    def on_float32(self, field_id, value):
+        self.seen.append(value)
+        self.enc.write_float32(field_id, value)
+
+    def on_float64(self, field_id, value):
+        self.seen.append(value)
+        self.enc.write_float64(field_id, value)
+
+    def on_float32_array(self, field_id, values):
+        self.seen.extend(values)
+        self.enc.write_float32_array(field_id, values)
+
+    def on_float64_array(self, field_id, values):
+        self.seen.extend(values)
+        self.enc.write_float64_array(field_id, values)
+
+
+def _feed(dec, wire: bytes, step: int) -> None:
+    for i in range(0, len(wire), step):
+        status = dec.feed(wire[i : i + step])
+    assert status is Status.COMPLETE
+
+
+@each_encoder
+@each_decoder
+@each_width
+@pytest.mark.parametrize("step", [1, 1 << 20], ids=["byte by byte", "whole"])
+def test_every_scalar_pattern_decodes_and_re_encodes(step, width, dec_cls, enc_cls):
+    for bits in (*NANS[width].values(), *EXACT[width].values()):
+        raw = _raw(bits, width)
+        rw = _Rewriter(enc_cls())
+        _feed(dec_cls(**NO_CAPS, visitor=rw), _frame(raw, width), step)
+        (value,) = rw.seen
+        assert (value != value) == _is_nan_pattern(raw, width), hex(bits)
+        assert rw.enc.getvalue() == _frame(_canonicalized(raw, width), width), hex(bits)
+
+
+@each_encoder
+@each_decoder
+@each_width
+@pytest.mark.parametrize("step", [1, 1 << 20], ids=["byte by byte", "whole"])
+def test_every_array_pattern_decodes_and_re_encodes(step, width, dec_cls, enc_cls):
+    payload = b"".join(
+        _raw(b, width) for b in (*NANS[width].values(), *EXACT[width].values())
+    )
+    rw = _Rewriter(enc_cls())
+    _feed(dec_cls(**NO_CAPS, visitor=rw), _array_frame(payload, width), step)
+    assert sum(v != v for v in rw.seen) == len(NANS[width])
+    assert rw.enc.getvalue() == _array_frame(_canonicalized(payload, width), width)
+
+
+@each_encoder
+@each_decoder
+@each_width
+def test_a_bound_nan_decodes_and_re_encodes(width, dec_cls, enc_cls):
+    """The other route a value is delivered by: into a binding's storage."""
+    raws = [_raw(b, width) for b in (*NANS[width].values(), *EXACT[width].values())]
+    b = Binding()
+    b = b.float32(7, at=0) if width == 4 else b.float64(7, at=0)
+    for raw in raws:
+        words = array.array("d", [0.0])
+        assert dec_cls(**NO_CAPS, binding=b, words=words).feed(_frame(raw, width)) is Status.COMPLETE
+        assert (words[0] != words[0]) == _is_nan_pattern(raw, width)
+        enc = enc_cls()
+        (enc.write_float32 if width == 4 else enc.write_float64)(7, words[0])
+        assert enc.getvalue() == _frame(_canonicalized(raw, width), width)
+
+
+@each_encoder
+@each_decoder
+def test_a_whole_message_re_encodes_with_the_canonical_nan(dec_cls, enc_cls):
+    # nested.f32 = 0x7F800001 (wire 01 00 80 7f), which becomes 00 00 c0 7f. The
+    # rest of the message comes back byte for byte.
     wire = bytes.fromhex("5602200100807f07a606560707c60c07ce0c07")
-    assert _reencode_message(wire) == wire
+    assert _reencode_message(wire, dec_cls, enc_cls) == bytes.fromhex(
+        "5602200000c07f07a606560707c60c07ce0c07")
 
 
-def _reencode_message(wire: bytes) -> bytes:
+def _reencode_message(wire: bytes, dec_cls, enc_cls) -> bytes:
     """Structural decode -> re-encode of a whole message (mirrors the harness).
 
     A transcoder must reproduce the input byte-for-byte, and the input carries
@@ -131,7 +450,7 @@ def _reencode_message(wire: bytes) -> bytes:
         """Writes back every field it is handed, in order."""
 
         def __init__(self) -> None:
-            self.enc = Encoder()
+            self.enc = enc_cls()
 
         def on_sequence_begin(self, field_id):
             self.enc.write_sequence_begin_lazy(field_id)
@@ -171,78 +490,15 @@ def _reencode_message(wire: bytes) -> bytes:
             self.enc.write_float64_array(field_id, values_)
 
     t = Transcoder()
-    assert Decoder(**NO_CAPS, visitor=t).feed(wire) is Status.COMPLETE
+    assert dec_cls(**NO_CAPS, visitor=t).feed(wire) is Status.COMPLETE
     enc = t.enc
     return enc.getvalue()
-
-
-def test_fp32_array_mixes_nan_and_ordinary_elements():
-    """A NaN and an ordinary value in the *same* fp32 array.
-
-    Only a NaN needs the raw-bits path — every other value converts exactly
-    through ``struct``'s own ``f`` code — so the array codec decides per element.
-    An array that mixes the two is the case where getting that split wrong shows:
-    a NaN handed to the exact path would come back quieted, and an ordinary value
-    handed to the bit path must still come back identical.
-    """
-    payloads = ["0000803f", "0100807f", "000000c0", "ffff7f7f", "00000080"]
-
-    enc = Encoder()
-    enc.write_float32_array(4, [0.0] * len(payloads))
-    frame = enc.getvalue()[: -4 * len(payloads)] + bytes.fromhex("".join(payloads))
-
-    got = values(Decoder, frame)[0][2]
-    assert got[0] == 1.0 and got[2] == -2.0 and got[4] == 0.0
-
-    out = Encoder()
-    out.write_float32_array(4, got)
-    assert out.getvalue()[-4 * len(payloads):].hex() == "".join(payloads)
-
-
-# --- narrowing a NaN whose payload fp32 cannot hold --------------------------
-#
-# An fp32 mantissa is the top 23 bits of the fp64 one, so the low 29 bits are
-# dropped by the narrowing `write_float32` performs on a Python float (a C
-# double). A NaN whose *whole* payload lives in those bits would narrow to an
-# all-zero mantissa — which is no longer a NaN but ±inf. §4.6 allows the payload
-# to be lost (fp32 cannot represent it) but not the value's class: a NaN must
-# stay a NaN, so the narrowing forces the is-quiet bit back on. Both engines do
-# it, and CI runs this file under each.
-
-
-def _f64_hex(bits: int) -> str:
-    return struct.pack("<Q", bits).hex()
-
-
-#: fp64 bit pattern -> the fp32 payload `write_float32` must produce.
-NARROWED_NAN = {
-    "sNaN, payload 1 (lost)": (0x7FF0000000000001, "0000c07f"),
-    "negative sNaN, payload 1 (lost)": (0xFFF0000000000001, "0000c0ff"),
-    "sNaN, all 29 dropped bits set": (0x7FF000001FFFFFFF, "0000c07f"),
-    "negative sNaN, all 29 dropped bits set": (0xFFF000001FFFFFFF, "0000c0ff"),
-    # Control: the lowest payload bit fp32 *can* hold (bit 29) survives, and the
-    # value stays signaling — the rescue above must not fire here.
-    "sNaN, lowest surviving payload bit": (0x7FF0000020000000, "0100807f"),
-}
-
-
-@pytest.mark.parametrize("name,case", list(NARROWED_NAN.items()), ids=list(NARROWED_NAN))
-def test_nan_narrowed_to_fp32_stays_a_nan(name, case):
-    bits, expected = case
-    value = values(Decoder, _f64_frame(_f64_hex(bits)))[0][2]
-    assert value != value, "the fp64 NaN did not survive the trip through a float"
-
-    out = Encoder()
-    out.write_float32(7, value)
-    got = out.getvalue()[-4:].hex()
-    assert got != "0000807f" and got != "000080ff", f"{name} collapsed to inf"
-    assert got == expected, f"{name} narrowed to {got}"
 
 
 def test_unpack_f32_bits_matches_struct_on_ordinary_values():
     """The raw-bit widening agrees with the ordinary one on every non-NaN value.
 
-    ``_unpack_f32_bits`` exists for NaN payloads (§6.5): the public helpers reach
+    ``_unpack_f32_bits`` exists for NaNs: the public helpers reach
     its bit path only for a NaN and take ``struct``'s exact conversion otherwise,
     so its own non-NaN fallback is what any future caller that skips that test
     would land in. Pin the two to each other — a bit path that quietly disagreed
@@ -256,23 +512,14 @@ def test_unpack_f32_bits_matches_struct_on_ordinary_values():
         assert struct.pack("<d", via_bits) == struct.pack("<d", unpack_f32(raw)), hexbits
 
 
-# --- §6.5's raw-wire-bytes path ---------------------------------------------
+# --- the raw fp32 channel -------------------------------------------------------
 #
-# The tests above prove the *outcome*: an fp32 payload survives decode ->
-# re-encode. It holds today only because ``_core`` does the width conversion by
-# hand on the bit pattern instead of letting the hardware quiet the NaN — a
-# property of this implementation on this platform, not a mechanism.
-#
-# §6.5 requires the mechanism: a double-only target "**MUST** provide a
-# **raw-wire-bytes** path for bit-exact consumers (transcode, round-trip, any
-# re-encode) that re-emits those bytes **verbatim**" and "**MUST NOT** re-encode
-# an ``fp32`` from the widened value", at "**every** ``fp32`` position — a
-# **scalar** ``fp32`` (§4.6) **and** each element of an ``fp32`` array (§4.8)".
-# These pin that channel.
+# ``on_float32_bits`` / ``on_float32_array_bits`` hand over the bits as received, a
+# NaN's included, and the raw writers above put them back with every NaN canonical.
 
 
 class _BitTaker(Visitor):
-    """A bit-exact consumer: it never sees a ``float``."""
+    """A consumer of wire bits: it never sees a ``float``."""
 
     def __init__(self) -> None:
         self.scalars: list[tuple[int, int]] = []
@@ -293,68 +540,39 @@ class _BitTaker(Visitor):
         self.arrays.append((field_id, count, bytes(payload)))
 
 
-@pytest.mark.parametrize("enc_cls", ENCODERS)
-@pytest.mark.parametrize("dec_cls", DECODERS)
-@pytest.mark.parametrize("name,hexbits", list(FP32_PAYLOADS.items()), ids=list(FP32_PAYLOADS))
-def test_a_scalar_fp32_reaches_a_bit_consumer_as_wire_bits(
-    name, hexbits, dec_cls, enc_cls
-):
-    raw = bytes.fromhex(hexbits)
-    enc = enc_cls()
-    enc.write_float32(7, 0.0)
-    enc.flush()
-    wire = enc.getvalue()[:-4] + raw
-
-    taker = _BitTaker()
-    assert dec_cls(**NO_CAPS, visitor=taker).feed(wire) is Status.COMPLETE
-    assert taker.values == [], "the raw channel must replace the value one"
-    assert taker.scalars == [(7, int.from_bytes(raw, "little"))]
-
-    # And back out verbatim: no float is constructed anywhere on this path.
-    out = enc_cls()
-    out.write_float32_bits(7, taker.scalars[0][1])
-    out.flush()
-    assert out.getvalue() == wire
+RAW_PAYLOAD = b"".join(_raw(b, 4) for b in (*F32_NANS.values(), *F32_EXACT.values()))
 
 
-@pytest.mark.parametrize("enc_cls", ENCODERS)
-@pytest.mark.parametrize("dec_cls", DECODERS)
-def test_every_element_of_an_fp32_array_reaches_it_as_wire_bits(dec_cls, enc_cls):
-    """§6.5 is stated over array positions too, so the scalar channel alone
-    would not meet it."""
-    payload = b"".join(bytes.fromhex(h) for h in FP32_PAYLOADS.values())
-    enc = enc_cls()
-    enc.write_float32_array(2, [0.0] * len(FP32_PAYLOADS))
-    enc.flush()
-    wire = enc.getvalue()[: -len(payload)] + payload
+@each_encoder
+@each_decoder
+def test_a_scalar_fp32_reaches_a_bit_consumer_as_wire_bits(dec_cls, enc_cls):
+    for bits in (*F32_NANS.values(), *F32_EXACT.values()):
+        raw = _raw(bits, 4)
+        taker = _BitTaker()
+        assert dec_cls(**NO_CAPS, visitor=taker).feed(_frame(raw, 4)) is Status.COMPLETE
+        assert taker.values == [], "the raw channel must replace the value one"
+        assert taker.scalars == [(7, bits)]
 
-    taker = _BitTaker()
-    assert dec_cls(**NO_CAPS, visitor=taker).feed(wire) is Status.COMPLETE
-    assert taker.values == []
-    assert taker.arrays == [(2, len(FP32_PAYLOADS), payload)]
-
-    out = enc_cls()
-    out.write_float32_array_bits(2, payload)
-    out.flush()
-    assert out.getvalue() == wire
+        out = enc_cls()
+        out.write_float32_bits(*taker.scalars[0])
+        assert out.getvalue() == _frame(_canonicalized(raw, 4), 4)
 
 
-@pytest.mark.parametrize("enc_cls", ENCODERS)
-@pytest.mark.parametrize("dec_cls", DECODERS)
-def test_the_raw_array_payload_survives_a_chunk_boundary(dec_cls, enc_cls):
-    """A payload split across fed chunks reaches the handler whole, and the
-    handler still gets the same bytes."""
-    payload = b"".join(bytes.fromhex(h) for h in FP32_PAYLOADS.values())
-    enc = enc_cls()
-    enc.write_float32_array(2, [0.0] * len(FP32_PAYLOADS))
-    enc.flush()
-    wire = enc.getvalue()[: -len(payload)] + payload
-
+@each_encoder
+@each_decoder
+@pytest.mark.parametrize("step", [3, 1 << 20], ids=["chunked", "whole"])
+def test_every_element_of_an_fp32_array_reaches_it_as_wire_bits(step, dec_cls, enc_cls):
+    """Whole, and split across fed chunks: the handler gets the same bytes."""
     taker = _BitTaker()
     dec = dec_cls(**capped(reassembly=bytearray(256)), visitor=taker)
-    for i in range(0, len(wire), 3):
-        dec.feed(wire[i : i + 3])
-    assert taker.arrays == [(2, len(FP32_PAYLOADS), payload)]
+    _feed(dec, _array_frame(RAW_PAYLOAD, 4), step)
+    assert taker.values == []
+    ((field_id, count, payload),) = taker.arrays
+    assert (field_id, count, payload) == (7, len(RAW_PAYLOAD) // 4, RAW_PAYLOAD)
+
+    out = enc_cls()
+    out.write_float32_array_bits(field_id, payload)
+    assert out.getvalue() == _array_frame(_canonicalized(RAW_PAYLOAD, 4), 4)
 
 
 @pytest.mark.parametrize("dec_cls", DECODERS)

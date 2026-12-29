@@ -1,8 +1,8 @@
 """``sofab.float_arrays``: bit-pattern equality of float arrays (generator#636).
 
-The generated encoder omits a field iff its value equals its default, and floats
-round-trip bit-for-bit, so the comparison is on bit patterns: ``[-0.0, 1.5]`` is
-not the default ``[0.0, 1.5]``. Every case is checked against a plain reference
+The generated encoder omits a field iff its value equals its default, and every
+float but a NaN round-trips bit-for-bit, so the comparison is on bit patterns:
+``[-0.0, 1.5]`` is not the default ``[0.0, 1.5]``. Every case is checked against a plain reference
 bit loop written here, and the IEEE ``==`` the helper replaces is pinned to be
 wrong on exactly the cases that matter.
 """

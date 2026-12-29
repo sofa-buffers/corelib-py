@@ -30,11 +30,17 @@ _DISABLE = os.environ.get("SOFAB_DISABLE_NATIVE") == "1"
 # The accelerator exists only to be fast, so it is compiled for speed rather
 # than at the interpreter's default (usually ``-O2``): the hot paths are tight
 # varint/buffer loops that benefit from the extra inlining and unrolling ``-O3``
-# enables. Both flags are understood by every compiler that can build CPython
-# extensions on the respective platform, and the extension is ``optional=True``
-# anyway — a toolchain that rejects them falls back to pure Python rather than
-# failing the install.
-_OPT_FLAGS = ["/O2"] if sys.platform == "win32" else ["-O3"]
+# enables. The second flag undoes one part of a ``-ffast-math`` (``/fp:fast``) in
+# the environment's ``CFLAGS``: the encoder has to recognise a NaN, and that
+# option lets the compiler assume there is none. All of them are understood by
+# every compiler that can build CPython extensions on the respective platform, and
+# the extension is ``optional=True`` anyway — a toolchain that rejects them falls
+# back to pure Python rather than failing the install.
+_OPT_FLAGS = (
+    ["/O2", "/fp:precise"]
+    if sys.platform == "win32"
+    else ["-O3", "-fno-finite-math-only"]
+)
 
 
 def _make_extension() -> list[Extension]:

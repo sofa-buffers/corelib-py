@@ -86,10 +86,10 @@ def test_every_kind_lands_in_its_slot(enc_cls, dec_cls):
 
 
 @pytest.mark.parametrize(("enc_cls", "dec_cls"), ENGINE_PAIRS)
-def test_fp32_round_trips_bit_exactly_including_nan(enc_cls, dec_cls):
-    """§6.5: a float must survive bit-for-bit, and widening an fp32 into the
-    slot must not be the thing that loses it."""
-    payload = struct.unpack("<f", b"\x01\x00\xc0\x7f")[0]  # a signaling NaN
+def test_an_fp32_nan_round_trips_as_the_canonical_one(enc_cls, dec_cls):
+    """§4.6: a NaN with a payload is written as the one encoding NaN has, and the
+    slot receives a NaN."""
+    payload = struct.unpack("<f", b"\x01\x00\xc0\x7f")[0]
     enc = enc_cls()
     enc.write_float32(1, payload)
     enc.flush()
@@ -97,7 +97,7 @@ def test_fp32_round_trips_bit_exactly_including_nan(enc_cls, dec_cls):
     words, objects, _u, _q, f = storage(b)
     dec_cls(**NO_CAPS, binding=b, words=words).feed(enc.getvalue())
     assert math.isnan(f[0])
-    assert struct.pack("<f", f[0]) == b"\x01\x00\xc0\x7f"
+    assert struct.pack("<f", f[0]) == b"\x00\x00\xc0\x7f"
 
 
 @pytest.mark.parametrize(("enc_cls", "dec_cls"), ENGINE_PAIRS)
