@@ -4,7 +4,6 @@ corelib-c-cpp/test/c/test_ostream.c."""
 from __future__ import annotations
 
 import math
-import struct
 
 import pytest
 from vectors import DBL_MAX, FLT_MAX, FP64_FROM_FLOAT, FULL_SCALE_EXPECTED, build_full_scale, encode
@@ -133,12 +132,11 @@ def test_full_scale_example():
     assert enc.getvalue() == FULL_SCALE_EXPECTED
 
 
-def test_fp32_array_specials_finite_prefix():
-    # +0, -0, +inf, -inf (NaN tested separately; multiple bit patterns)
+def test_fp32_array_specials():
+    # +0, -0, +inf, -inf and a NaN, which goes out as the canonical one (§4.6)
     out = encode(lambda e: e.write_float32_array(0, [0.0, -0.0, math.inf, -math.inf, math.nan]))
-    expected_prefix = bytes(
+    expected = bytes(
         [0x05, 0x05, 0x20, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80,
-         0x00, 0x00, 0x80, 0x7F, 0x00, 0x00, 0x80, 0xFF]
+         0x00, 0x00, 0x80, 0x7F, 0x00, 0x00, 0x80, 0xFF, 0x00, 0x00, 0xC0, 0x7F]
     )
-    assert out[: len(expected_prefix)] == expected_prefix
-    assert math.isnan(struct.unpack("<f", out[-4:])[0])
+    assert out == expected

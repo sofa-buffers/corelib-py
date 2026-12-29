@@ -502,7 +502,7 @@ def test_a_skipped_field_is_never_asked(engine):
 
 @pytest.mark.parametrize("engine", ENGINES)
 def test_the_fp32_channel_is_per_field_not_per_decoder(engine):
-    """§6.5's raw-bits channel is chosen by overriding the hook, and a table
+    """The raw-bits channel is chosen by overriding the hook, and a table
     entry is a declaration about *its own* field.
 
     So the combination is well defined rather than ambiguous: a field the table

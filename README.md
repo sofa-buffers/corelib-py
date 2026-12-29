@@ -104,7 +104,7 @@ it changes only speed, never the wire format or the public API.
 | Sticky errors | `Encoder(sticky=True)` records the first failure and turns later writes into no-ops, so generated `serialize` code can check `enc.error` once. |
 | No silent truncation | An integer field accepts what Python accepts wherever an integer is required — anything with `__index__` (`int`, `bool`, `IntEnum`, NumPy integers). A `float` is refused with `SofaArgumentError`, `3.0` included. A blob field takes a byte string — `bytes`, `bytearray` or a one-dimensional `memoryview` of format `'B'` — measured in bytes; an `int`, a list, an `array.array` or a `memoryview` of wider items is refused, never converted. |
 | No unreadable message | The format-wide ceilings (CORELIB_PLAN §6.2) bind the encoder too: a field id above `ID_MAX`, an array count above `ARRAY_MAX`, nesting past `MAX_DEPTH`, and a string/blob payload above `FIXLEN_MAX` (2 GiB − 1) are each refused with `SofaArgumentError` **before** the field header is written. An oversized blob is refused on its length, before it is copied. |
-| Floats narrow by IEEE rules | A Python `float` is a C double, so `write_float32` (scalar and array) narrows on the way out: round-to-nearest, and a magnitude past `FLT_MAX` overflows to `±inf` — the same bytes a native-`fp32` corelib writes, and identical in both engines. NaN payloads, signaling ones included, keep their exact bits. |
+| Floats narrow by IEEE rules | A Python `float` is a C double, so `write_float32` (scalar and array) narrows on the way out: round-to-nearest, and a magnitude past `FLT_MAX` overflows to `±inf` — the same bytes a native-`fp32` corelib writes, and identical in both engines. `NaN` has one encoding on the wire: every NaN is written as `0x7FC00000` (`fp32`) or `0x7FF8000000000000` (`fp64`), whatever its sign or payload. A decoder accepts every NaN pattern and delivers a NaN. |
 | Reserve-offset | `Encoder.over_buffer(buf, offset=…)` leaves room at the front of the buffer for a lower-layer protocol header; a sink calling `buffer_set(buf, offset)` re-arms that room for **every** flushed packet. |
 | Sparse sequences | `write_sequence_begin_lazy` holds a sequence header back until the sequence receives content, so a sequence-typed field equal to its declared default is **omitted** rather than framed empty (MESSAGE_SPEC §2) — decided in one forward pass, without buffering the sub-message. `write_sequence_end` drops a contentless sequence; `write_sequence_end_keep` forces the frame out where presence itself carries meaning, such as a wrapper-array **element**, which is always framed even when all-default. |
 | Typed | Fully type-annotated with a `py.typed` marker (PEP 561); clean under `mypy --strict`. |
@@ -369,31 +369,31 @@ class Handler(Visitor):
         return self.samples if field_id == 5 else None
 ```
 
-An `array("f")` is refused rather than silently narrowed. A consumer that needs
-an `fp32`'s **wire bits** intact takes `on_float32_array_bits` instead — see
-*Bit-exact floats* below.
+An `array("f")` is refused rather than silently narrowed. A consumer that wants
+an `fp32`'s **wire bits** takes `on_float32_array_bits` instead — see
+*Raw `fp32` bits* below.
 
-#### Bit-exact floats: `on_float32_bits` and `write_float32_bits`
+#### Raw `fp32` bits: `on_float32_bits` and `write_float32_bits`
 
-Python's only float is a double, and widening an `fp32` to one **sets the quiet
-bit**: a signaling NaN's payload is destroyed the instant the value passes
-through the wider float, and no later code can recover it. CORELIB_PLAN §6.5
-therefore requires a double-only target to carry an `fp32` to a bit-exact
-consumer as wire bits:
+Python's only float is a double, so an `fp32` is widened on the way in and
+narrowed on the way out. A visitor that has no use for the value, such as a
+transcoder, can take the wire bits and skip both conversions:
 
 ```python
 class Transcoder(Visitor):
     def on_float32_bits(self, field_id, bits):        # instead of on_float32
-        out.write_float32_bits(field_id, bits)        # verbatim, no float
+        out.write_float32_bits(field_id, bits)        # no float in between
 
     def on_float32_array_bits(self, field_id, count, payload):
         out.write_float32_array_bits(field_id, payload)
 ```
 
 Both hooks are opt-in by override, and both replace their value-carrying twin
-for every `fp32` the message holds. `payload` is a read-only view of the bytes
-you fed; it is released when the callback returns, so copy what you need to keep.
-A producer that has a value rather than bytes writes `write_float32` as before.
+for every `fp32` the message holds. They hand over the bits as received, a NaN's
+included. The two writers put every value back unchanged except a NaN, which goes
+out as `0x7FC00000` like everywhere else. `payload` is a read-only view of the
+bytes you fed; it is released when the callback returns, so copy what you need to
+keep. A producer that has a value rather than bytes writes `write_float32`.
 
 #### Bounding what a decode holds: `reassembly`
 
@@ -439,9 +439,9 @@ means to skip, which is still buffered while it is walked.
 
 #### Float arrays against their default: `sofab.float_array_bits_equal`
 
-A float array field is omitted on the wire iff it equals its default, and floats
-round-trip bit-for-bit, so that comparison is on **bit patterns**, not IEEE
-`==`: `[-0.0, 1.5]` is not the default `[0.0, 1.5]`. `float_array_bits_equal(a, b)`
+A float array field is omitted on the wire iff it equals its default, and every
+float but NaN keeps its exact bits, so that comparison is on **bit patterns**,
+not IEEE `==`: `[-0.0, 1.5]` is not the default `[0.0, 1.5]`. `float_array_bits_equal(a, b)`
 is true iff the lengths match and every element has the identical 64-bit pattern
 of the held double (`+0.0` differs from `-0.0`; a NaN equals only a NaN with the
 same payload; an `int` compares as the double it converts to). It works for both
@@ -995,10 +995,10 @@ is copied, and is never grown. A `string_into` payload is still validated as
 UTF-8 (§6.7.2). With `string_into`/`blob_into` a whole message — scalars,
 arrays, strings and blobs — decodes without a single allocation the sender chose.
 
-`fp32` additionally has §6.5's raw channel — `on_float32_bits` and
+`fp32` additionally has a raw channel — `on_float32_bits` and
 `on_float32_array_bits`, paired with `Encoder.write_float32_bits` /
-`write_float32_array_bits` — for a consumer that has to reproduce the wire bytes
-rather than the value.
+`write_float32_array_bits` — for a consumer that wants the wire bits rather than
+the value.
 
 **Where this port stands against CORELIB_PLAN §6.6, stated plainly.** The codec
 allocates nothing a wire number sizes on the paths above — encode, a `Binding`

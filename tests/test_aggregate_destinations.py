@@ -16,7 +16,7 @@ aggregate, and requires one of them:
 ``fp64`` array had neither, on the only surface §5.3.1 permits, so the wire
 still sized an allocation inside the codec with *both* documented opt-outs
 taken. This file covers the two hooks that close that: ``on_string_begin`` and
-``on_float_array_begin``. (``fp32`` arrays additionally have §6.5's raw route,
+``on_float_array_begin``. (``fp32`` arrays additionally have a raw route,
 ``on_float32_array_bits``, in ``tests/test_float_nan_bits.py``.)
 """
 
@@ -368,36 +368,39 @@ def test_a_capped_fp32_array_still_reaches_the_raw_route_verdict(dec_cls):
 
 @pytest.mark.parametrize("dec_cls", DECODERS)
 def test_a_nan_survives_the_binding_float_array_path(dec_cls):
-    """The block conversion into a caller destination keeps a signaling NaN's
-    payload — it re-derives a block containing one from its raw bits rather
-    than letting the widening quiet it (§6.5)."""
+    """The block conversion into a caller destination delivers a NaN as a NaN and
+    the values around it exactly; re-encoded, the NaN is the canonical one
+    (§4.6)."""
     from sofab import Binding
     from sofab._core import FARRAY_CHUNK
 
     snan = bytes.fromhex("0100807f")
+    canonical = bytes.fromhex("0000c07f")
     ordinary = bytes.fromhex("0000803f")
     # Both sides of the block boundary the conversion works in: a payload
     # shorter than one block, and one where a whole block carries the NaN.
     for count in (3, FARRAY_CHUNK + 3):
         # A NaN in the first block *and* in the last, so both the full-block
-        # conversion and the short tail take their bit-preserving path.
+        # conversion and the short tail meet one.
         payload = snan + ordinary * (count - 2) + snan
         template = Encoder()
         template.write_float32_array(1, [0.0] * count)
         template.flush()
-        wire = template.getvalue()[: -4 * count] + payload
+        head = template.getvalue()[: -4 * count]
+        wire = head + payload
 
         binding = Binding().float32_array(1, at=0, cap=count)
         words = bytearray(binding.tree_words_required * 8)
         dec = dec_cls(**NO_CAPS, binding=binding, words=words)
         assert dec.feed(wire) is Status.COMPLETE, count
 
+        got = array.array("d", memoryview(words).cast("d")[:count])
+        assert [v != v for v in got] == [True, *[False] * (count - 2), True], count
+
         out = Encoder()
-        out.write_float32_array(
-            1, array.array("d", memoryview(words).cast("d")[:count])
-        )
+        out.write_float32_array(1, got)
         out.flush()
-        assert out.getvalue() == wire, count
+        assert out.getvalue() == head + canonical + ordinary * (count - 2) + canonical, count
 
 
 @pytest.mark.parametrize("enc_cls", ENCODERS)

@@ -235,6 +235,52 @@ def test_array_shrank_mid_encode_is_invalid_argument():
         sp.Encoder().write_unsigned_array(1, values)
 
 
+@pytest.mark.parametrize("method", ["write_float32_array", "write_float64_array"])
+@pytest.mark.parametrize("change", [list.clear, lambda v: v.__setitem__(slice(None), ["x"] * len(v))],
+                         ids=["shrunk", "replaced"])
+@pytest.mark.parametrize("room, used, count", [
+    (64, 0, 5000),  # the drain falls inside the payload
+    (2, 0, 1),      # ... inside the header, one element at a time after it
+    (64, 63, 3),    # ... inside the header, and the payload then fits
+])
+def test_float_array_changed_by_the_sink_is_invalid_argument(method, change, room, used, count):
+    """The float twin: elements are read with no conversion, so the only code
+    that can change the list mid-encode is the flush sink."""
+    sp = pytest.importorskip("sofab._speedups", reason="native extension not built")
+    values = [1.5] * count
+    enc = sp.Encoder.over_buffer(bytearray(room), used, lambda _chunk: change(values))
+    with pytest.raises(SofaArgumentError, match="while it was being encoded"):
+        getattr(enc, method)(1, values)
+
+
+@pytest.mark.parametrize("count", [3, 100])
+def test_float_array_changed_by_an_argument_is_invalid_argument(count):
+    """... or an id or a cap that is not a plain ``int``."""
+    sp = pytest.importorskip("sofab._speedups", reason="native extension not built")
+    values = [1.5] * count
+
+    class Id:
+        def __index__(self):
+            values.clear()
+            return 1
+
+    class Cap:
+        def __lt__(self, other):
+            values.clear()
+            return False
+
+        def __gt__(self, other):
+            return True
+
+        __index__ = __int__ = lambda self: 1 << 20
+
+    with pytest.raises(SofaArgumentError, match="while it was being encoded"):
+        sp.Encoder().write_float64_array(Id(), values)
+    values[:] = [1.5] * count
+    with pytest.raises(SofaArgumentError, match="while it was being encoded"):
+        sp.Encoder().write_float64_array_bounded(1, values, Cap())
+
+
 # --- §7.3 against the rest of the decode contract ---------------------------
 
 

@@ -2147,8 +2147,7 @@ class Decoder:
                 # _next_wire already refused any other width for these two, so
                 # the payload is exactly 4 or 8 bytes.
                 if self._wants_f32_bits:
-                    # §6.5: a bit-exact consumer takes the wire bits, never the
-                    # widened value.
+                    # The handler asked for the wire bits instead of the value.
                     visitor.on_float32_bits(fid, _core.unpack_u32(data))
                 else:
                     visitor.on_float32(fid, _core.unpack_f32(data))
@@ -2300,9 +2299,8 @@ class Decoder:
         self._wants_farray_begin = (
             cls.on_float_array_begin is not Visitor.on_float_array_begin
         )
-        # §6.5's raw fp32 channel, opt-in by override: a handler that overrides
-        # it is a bit-exact consumer and gets the wire bits instead of the
-        # widened value.
+        # The raw fp32 channel, opt-in by override: a handler that overrides it
+        # gets the wire bits instead of the widened value.
         self._wants_f32_bits = cls.on_float32_bits is not Visitor.on_float32_bits
         self._wants_f32_array_bits = (
             cls.on_float32_array_bits is not Visitor.on_float32_array_bits
@@ -2393,10 +2391,10 @@ class Decoder:
     ) -> None:
         """Hand an ``fp32`` array's payload to the handler as raw wire bytes.
 
-        §6.5's array half. Nothing is decoded and nothing is allocated: the
-        payload is claimed in place and passed through the callback, which is
-        §6.7's second route — the bytes are the caller's own input and their
-        validity ends when the callback returns.
+        Nothing is decoded and nothing is allocated: the payload is claimed in
+        place and passed through the callback, which is §6.7's second route —
+        the bytes are the caller's own input and their validity ends when the
+        callback returns.
         """
         if pending[0] == _LIMIT:
             # No storage of the decoder's is at stake, but the handler has not

@@ -106,7 +106,7 @@ Writer = object  # anything with .write(bytes)
 
 
 #: The raw fp32 wire form: four little-endian bytes, written from the bits and
-#: never from a float (§6.5).
+#: never from a float.
 _U32_LE = _Struct("<I")
 
 #: ``operator.index`` where it already returns an exact ``int`` (3.10 on). The
@@ -921,23 +921,21 @@ class Encoder:
         self.write_unsigned(field_id, 1 if value else 0)
 
     def write_float32(self, field_id: SupportsIndex, value: float) -> None:
-        """Write a 32-bit IEEE-754 float as a little-endian fixlen field."""
+        """Write a 32-bit IEEE-754 float as a little-endian fixlen field.
+
+        Every NaN is written as ``0x7FC00000``: NaN has one encoding on the wire
+        (CORELIB_PLAN §4.6). Every other fp32 value keeps its exact bits.
+        """
         self._write_fixlen(field_id, _core.pack_f32(value), _ST_FP32)
 
     def write_float32_bits(self, field_id: SupportsIndex, bits: SupportsIndex) -> None:
-        """Write a 32-bit float from its **raw wire bits**, verbatim.
+        """Write a 32-bit float from its **raw wire bits**.
 
         ``bits`` is an unsigned 32-bit integer — the little-endian payload as it
         lay on the wire, which is what :meth:`sofab.Visitor.on_float32_bits`
-        hands back. The four bytes go out unchanged: no float is constructed and
-        no conversion happens, so nothing can quiet a signaling NaN on the way.
-
-        This is CORELIB_PLAN §6.5's other half. A double-only target "**MUST
-        NOT** re-encode an ``fp32`` from the widened value", because the IEEE
-        widening a Python ``float`` performs sets the quiet bit and destroys a
-        signaling NaN's payload. A transcoder, a round-trip or any re-encode
-        pairs this with ``on_float32_bits``; a producer that has a value rather
-        than bytes writes :meth:`write_float32` as before.
+        hands back. No float is constructed and the bits go out as they are,
+        except a NaN, which is written as the canonical ``0x7FC00000`` like
+        everywhere else (§4.6). The payload of a NaN therefore does not survive.
 
         Out of ``0..0xFFFFFFFF`` is :class:`SofaArgumentError` (§6.3).
         """
@@ -952,10 +950,15 @@ class Encoder:
         except SofaError as exc:
             self._fail(exc)
             return
+        if (raw & 0x7FFFFFFF) > 0x7F800000:
+            raw = 0x7FC00000  # NaN has one encoding (§4.6)
         self._write_fixlen(field_id, _U32_LE.pack(raw), _ST_FP32)
 
     def write_float64(self, field_id: SupportsIndex, value: float) -> None:
-        """Write a 64-bit IEEE-754 float as a little-endian fixlen field."""
+        """Write a 64-bit IEEE-754 float as a little-endian fixlen field.
+
+        Every NaN is written as ``0x7FF8000000000000``; see :meth:`write_float32`.
+        """
         self._write_fixlen(field_id, _core.pack_f64(value), _ST_FP64)
 
     def write_string(self, field_id: SupportsIndex, text: str) -> None:
@@ -1217,6 +1220,7 @@ class Encoder:
         """Write an array of 32-bit floats as a packed little-endian fixlen array.
 
         The element count must be ``0..ARRAY_MAX``, else :class:`SofaArgumentError`.
+        A NaN element is written as the canonical NaN, as by :meth:`write_float32`.
         A zero-count array emits ``[header][count=0][fixlen_word]`` — the
         ``fixlen_word`` is always present (so empty fp32/fp64 arrays stay
         distinguishable) but there is no payload (§4.8).
@@ -1233,7 +1237,7 @@ class Encoder:
     def write_float32_array_bits(
         self, field_id: SupportsIndex, payload: Any, count: int | None = None
     ) -> None:
-        """Write an ``fp32`` array from its **raw wire bytes**, verbatim.
+        """Write an ``fp32`` array from its **raw wire bytes**.
 
         ``payload`` is any bytes-like object holding the array's little-endian
         payload — ``4 * count`` bytes, which is what
@@ -1241,9 +1245,8 @@ class Encoder:
         to state it, or leave it out and it is ``len(payload) // 4``; a length
         that is not a multiple of four is :class:`SofaArgumentError`.
 
-        The array half of :meth:`write_float32_bits`, and for the same reason:
-        §6.5's bit-exactness requirement is stated over "**every** ``fp32``
-        position … **and** each element of an ``fp32`` array".
+        The array half of :meth:`write_float32_bits`: every element goes out as
+        it is, except a NaN, which is written as the canonical one.
         """
         if not self._begin():
             return
@@ -1265,7 +1268,7 @@ class Encoder:
                 self._array_header(field_id, _WT_ARRAY_FIXLEN, have)
                 # §4.8: the fixlen_word is always present, empty array included.
                 self._emit_varint((4 << 3) | _ST_FP32)
-                self._put(bytes(view))
+                self._put(_core.canonical_f32_payload(view))
             finally:
                 view.release()
         except SofaError as exc:
@@ -1275,6 +1278,7 @@ class Encoder:
         """Write an array of 64-bit floats as a packed little-endian fixlen array.
 
         The element count must be ``0..ARRAY_MAX``, else :class:`SofaArgumentError`.
+        A NaN element is written as the canonical NaN, as by :meth:`write_float64`.
         A zero-count array emits ``[header][count=0][fixlen_word]`` — the
         ``fixlen_word`` is always present (so empty fp32/fp64 arrays stay
         distinguishable) but there is no payload (§4.8).
@@ -1300,7 +1304,7 @@ class Encoder:
         if not self._begin():
             return
         try:
-            seq = [float(v) for v in values]
+            seq = [*map(float, values)]
             if cap is not None and len(seq) > cap and cap >= 0:
                 raise SofaArgumentError(f"array of {len(seq)} elements exceeds cap {cap}")
             self._array_header(field_id, _WT_ARRAY_FIXLEN, len(seq))
@@ -1309,7 +1313,7 @@ class Encoder:
             # array stay distinguishable on the wire. The payload loop then runs
             # zero times for a zero-count array.
             self._emit_varint((elem_size << 3) | subtype)
-            self._put(pack_array(seq))  # one struct.pack for the whole array
+            self._put(pack_array(seq))
         except SofaError as exc:
             self._fail(exc)
 

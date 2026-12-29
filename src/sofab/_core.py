@@ -4,13 +4,15 @@ Little-endian via ``struct`` with ``<``; this is correct on big-endian hosts
 too (struct handles the byte order), matching the explicit LE handling in the
 other core libs.
 
-fp32 values are carried through a Python ``float`` (a C ``double``). A *hardware*
-fp32->fp64 widening (or fp64->fp32 narrowing) quiets a signaling NaN — it sets
-the mantissa's is-quiet bit — which MESSAGE_SPEC / CORELIB_PLAN §4.6 forbids:
-every float payload, NaN included, must round-trip bit-for-bit with no
-normalization. So for a NaN we do the width conversion by hand on the raw bits,
-preserving the sign, the payload, and the signaling bit. Non-NaN values take
-the plain ``struct`` path (their conversion is exact and never quiets).
+``NaN`` is one value with one encoding (CORELIB_PLAN §4.6): the ``pack``
+helpers write every NaN, whatever its sign, kind or payload, as the canonical
+one, and every other value with its exact bits. The ``unpack`` helpers accept
+every NaN pattern and deliver a NaN (§6.5).
+
+An fp32 is carried through a Python ``float`` (a C ``double``). A *hardware*
+fp32->fp64 widening quiets a signaling NaN, so the ``unpack`` helpers widen a NaN
+by hand and deliver the received bits; every other value takes the plain
+``struct`` path, whose conversion is exact.
 """
 
 from __future__ import annotations
@@ -38,6 +40,11 @@ _F64 = struct.Struct("<d")
 _U32 = struct.Struct("<I")
 _U64 = struct.Struct("<Q")
 
+# The canonical NaN (§4.6), as wire bytes and as the value that packs to them.
+_F32_NAN = b"\x00\x00\xc0\x7f"
+_F64_NAN = b"\x00\x00\x00\x00\x00\x00\xf8\x7f"
+_NAN: float = _F64.unpack(_F64_NAN)[0]
+
 # fp32 field masks.
 _F32_EXP = 0x7F800000  # all exponent bits (NaN/inf when set)
 _F32_MANT = 0x007FFFFF  # 23-bit mantissa (nonzero => NaN, zero => inf)
@@ -46,7 +53,7 @@ _F32_MANT = 0x007FFFFF  # 23-bit mantissa (nonzero => NaN, zero => inf)
 def _unpack_f32_bits(bits: int) -> float:
     """Widen a raw little-endian fp32 bit pattern to a Python float.
 
-    NaN is widened bit-for-bit (see module docstring); every other value goes
+    A NaN keeps the received bits (see module docstring); every other value goes
     through ``struct`` where the fp32->fp64 conversion is exact.
     """
     if (bits & _F32_EXP) == _F32_EXP and (bits & _F32_MANT):
@@ -60,11 +67,13 @@ def _unpack_f32_bits(bits: int) -> float:
     return value
 
 
-def _pack_f32_bits(value: float) -> int:
-    """Narrow a Python float to a raw little-endian fp32 bit pattern.
+# A NaN is found with ``v != v`` rather than by testing its bits: CPython and PyPy
+# evaluate the comparison as IEEE 754 defines it (there is no fast-math to remove
+# it), while reaching the bits costs two ``struct`` calls per value.
 
-    NaN is narrowed bit-for-bit (inverse of :func:`_unpack_f32_bits`); every
-    other value goes through ``struct``.
+
+def pack_f32(value: float) -> bytes:
+    """Pack a single fp32 value to 4 little-endian bytes, a NaN as the canonical one.
 
     A magnitude too large for fp32 **overflows to ±inf**, which is the IEEE-754
     fp64->fp32 narrowing every native-``fp32`` corelib performs (a C ``(float)``
@@ -77,64 +86,44 @@ def _pack_f32_bits(value: float) -> int:
     that engine parity and leave the §6.3 outcome set (``OverflowError`` is no
     ``SofaError``, so sticky mode could not latch it).
     """
-    if value != value:  # NaN — only a NaN is unequal to itself
-        dbits: int = _U64.unpack(_F64.pack(value))[0]
-        # Recover the top 23 mantissa bits (>> 29), keeping sign + signaling bit.
-        bits = ((dbits >> 63) << 31) | _F32_EXP | ((dbits >> 29) & _F32_MANT)
-        if (bits & _F32_MANT) == 0:
-            # A NaN whose payload lived only in the dropped low bits would
-            # collapse to inf; force it back to a (quiet) NaN instead.
-            bits |= 0x00400000
-        return bits
+    if type(value) is not float:
+        value = _as_double(value)
+    if value != value:
+        return _F32_NAN
     try:
-        narrowed: int = _U32.unpack(_F32.pack(value))[0]
-        return narrowed
+        return _F32.pack(value)
     except OverflowError:
-        # Cold: only an out-of-fp32-range magnitude gets here. float() re-raises
-        # for a value that is not even a double (a huge int), which is what the
-        # native path does with it too.
-        return _F32_EXP | (0x80000000 if float(value) < 0.0 else 0)
-
-
-# The bit-level fp32 helpers above exist for NaN alone: only a NaN payload has
-# to survive the trip through a Python ``float`` unchanged (§4.6/§6.5). Every
-# other value converts exactly through ``struct``'s own ``f`` code, in ONE call
-# rather than the unpack->pack->unpack round trip the bit path costs — and
-# whether a value is a NaN is answered by the conversion itself (``v != v``),
-# so the fast path needs no test of its own before it runs.
-
-
-def pack_f32(value: float) -> bytes:
-    """Pack a single fp32 value to 4 little-endian bytes."""
-    if value == value:  # not NaN: struct narrows exactly, except on overflow
-        try:
-            return _F32.pack(value)
-        except OverflowError:
-            pass
-    return _U32.pack(_pack_f32_bits(value))
+        return _U32.pack(_F32_EXP | (0x80000000 if value < 0.0 else 0))
 
 
 def pack_f64(value: float) -> bytes:
-    """Pack a single fp64 value to 8 little-endian bytes."""
+    """Pack a single fp64 value to 8 little-endian bytes, a NaN as the canonical one."""
+    if type(value) is not float:
+        value = _as_double(value)
+    if value != value:
+        return _F64_NAN
     return _F64.pack(value)
+
+
+def _as_double(value: Any) -> float:
+    """The ``float`` that ``struct`` packs for ``value``: an ``int``, a ``float``
+    subclass or an object with ``__float__``, any of which could otherwise answer
+    ``!=`` its own way and hide a NaN."""
+    double: float = _F64.unpack(_F64.pack(value))[0]
+    return double
 
 
 def unpack_f32(data: bytes) -> float:
     """Decode a single little-endian fp32 value from 4 bytes."""
     value: float = _F32.unpack(data)[0]
-    if value != value:  # NaN: re-derive it from the raw bits, payload intact
+    if value != value:  # NaN: re-derive it from the raw bits
         return _unpack_f32_bits(_U32.unpack(data)[0])
     return value
 
 
 def unpack_u32(data: Any) -> int:
-    """The raw little-endian 32 bits of an ``fp32`` payload, untouched.
-
-    CORELIB_PLAN §6.5 requires a double-only target to carry an ``fp32`` to a
-    bit-exact consumer as **wire bits**, never as the widened value: the IEEE
-    widening sets the quiet bit, and a signaling NaN's payload is gone the
-    instant it passes through a wider float. This is that channel.
-    """
+    """The raw little-endian 32 bits of an ``fp32`` payload, untouched: what
+    :meth:`sofab.Visitor.on_float32_bits` is handed."""
     bits: int = _U32.unpack(data)[0]
     return bits
 
@@ -146,7 +135,7 @@ def unpack_f64(data: bytes) -> float:
 
 
 def unpack_f32_array(data: Any, count: int, start: int = 0) -> list[float]:
-    """Decode ``count`` little-endian fp32 values (NaN-bit-preserving).
+    """Decode ``count`` little-endian fp32 values.
 
     ``data`` is any buffer and ``start`` the byte offset the payload begins at,
     so a caller holding the payload inside a larger buffer never slices a copy
@@ -165,19 +154,51 @@ def unpack_f64_array(data: Any, count: int, start: int = 0) -> list[float]:
     return list(struct.unpack_from(f"<{count}d", data, start))
 
 
+# The arrays that are packed through a prebuilt ``Struct``, by element count: on a
+# short array, building the format and looking it up costs more than the packing.
+_SHORT = 8
+_F32_SHORT = tuple(struct.Struct(f"<{n}f") for n in range(_SHORT + 1))
+_F64_SHORT = tuple(struct.Struct(f"<{n}d") for n in range(_SHORT + 1))
+
+
 def pack_f32_array(values: list[float]) -> bytes:
-    """Encode a list of fp32 values (NaN-bit-preserving), little-endian."""
-    if not any(v != v for v in values):
-        try:
-            return struct.pack(f"<{len(values)}f", *values)
-        except OverflowError:
-            pass
-    return struct.pack(f"<{len(values)}I", *[_pack_f32_bits(v) for v in values])
+    """Encode a list of fp32 values, little-endian, in one ``struct`` call.
+
+    ``values`` holds exact floats and is the encoder's own list: a NaN in it is
+    replaced in place by the canonical one.
+
+    ``sum`` looks at the whole list in one C call, and a NaN among the elements
+    always makes the result a NaN. The reverse does not hold (``inf - inf``), so
+    the elements are only looked at one by one when the sum says there may be one.
+    """
+    total = sum(values)
+    if total != total:
+        _canonicalize_nans(values)
+    n = len(values)
+    try:
+        if n <= _SHORT:
+            return _F32_SHORT[n].pack(*values)
+        return struct.pack(f"<{n}f", *values)
+    except OverflowError:  # a magnitude past fp32: see pack_f32
+        return b"".join([pack_f32(v) for v in values])
 
 
 def pack_f64_array(values: list[float]) -> bytes:
-    """Encode a list of fp64 values in one ``struct`` call (little-endian)."""
-    return struct.pack(f"<{len(values)}d", *values)
+    """Encode a list of fp64 values, little-endian; see :func:`pack_f32_array`."""
+    total = sum(values)
+    if total != total:
+        _canonicalize_nans(values)
+    n = len(values)
+    if n <= _SHORT:
+        return _F64_SHORT[n].pack(*values)
+    return struct.pack(f"<{n}d", *values)
+
+
+def _canonicalize_nans(values: list[float]) -> None:
+    """Replace every NaN in ``values`` by the canonical one, in place."""
+    for i, v in enumerate(values):
+        if v != v:
+            values[i] = _NAN
 
 
 # --- fixlen arrays straight into a caller destination -----------------------
@@ -224,7 +245,7 @@ def unpack_farray_into(
                 values = struct.unpack_from(f"<{n}f", data, pos)
             if any(v != v for v in values):
                 # A NaN in the block: re-derive the whole block from its raw
-                # bits so a signaling payload survives the widening (§6.5).
+                # bits, as unpack_f32 does for one value.
                 if n == FARRAY_CHUNK:
                     bits = _U32_CHUNK.unpack_from(data, pos)
                 else:
@@ -239,6 +260,33 @@ def unpack_farray_into(
             values = struct.unpack_from(f"<{n}d", data, pos)
         dst[at + off : at + off + n] = _array("d", values)
         off += n
+
+
+#: Bytes of a raw fp32 payload looked at per pass, a multiple of 4.
+_RAW_WINDOW = 4096
+
+
+def canonical_f32_payload(payload: Any) -> bytes:
+    """A copy of an fp32 array's wire bytes with every NaN canonical.
+
+    The top byte of a NaN is 0x7F or 0xFF. Those bytes are sliced out, one window
+    at a time, and searched in C, so only an element that has one of them (a NaN,
+    an infinity or a magnitude of 2**127 and up) is looked at on its own.
+    """
+    data = bytes(payload)
+    out: bytearray | None = None
+    for start in range(0, len(data), _RAW_WINDOW):
+        tops = data[start + 3 : start + _RAW_WINDOW : 4]
+        for top in (0x7F, 0xFF):
+            i = tops.find(top)
+            while i >= 0:
+                pos = start + i * 4
+                if _U32.unpack_from(data, pos)[0] & 0x7FFFFFFF > _F32_EXP:
+                    if out is None:
+                        out = bytearray(data)
+                    out[pos : pos + 4] = _F32_NAN
+                i = tops.find(top, i + 1)
+    return data if out is None else bytes(out)
 
 
 # --- UTF-8 validation without materializing the string ----------------------

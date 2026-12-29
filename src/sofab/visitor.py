@@ -326,9 +326,8 @@ class Visitor:
         that only wants one returns ``None`` for the other.
 
         Slots are 8 bytes for both subtypes because a Python ``float`` is a
-        double and that is what the values become. A consumer that needs an
-        ``fp32``'s **wire bits** intact takes :meth:`on_float32_array_bits`
-        instead (§6.5).
+        double and that is what the values become. A consumer that wants an
+        ``fp32``'s **wire bits** takes :meth:`on_float32_array_bits` instead.
 
         Called again for the same array if a chunk boundary suspends the read,
         so return the same answer each time.
@@ -350,8 +349,8 @@ class Visitor:
         """Handle a decoded 32-bit float field.
 
         The value is a Python ``float`` — a C ``double`` — because Python has no
-        other float. CORELIB_PLAN §6.5 permits that for a **value** consumer;
-        a consumer that has to reproduce the wire bytes takes
+        other float. Every NaN pattern is accepted and arrives as a NaN
+        (CORELIB_PLAN §6.5). A consumer that wants the wire bits themselves takes
         :meth:`on_float32_bits` instead.
         """
 
@@ -360,23 +359,10 @@ class Visitor:
 
         Override this and the decoder calls it *instead of* :meth:`on_float32`
         for every scalar ``fp32``. ``bits`` is the little-endian payload read as
-        an unsigned 32-bit integer, exactly as it lay on the wire, and
-        :meth:`sofab.Encoder.write_float32_bits` puts it back verbatim.
-
-        This is CORELIB_PLAN §6.5's required channel for a **double-only**
-        target, which Python is. IEEE widening ``fp32`` to a double **sets the
-        quiet bit**, so a signaling NaN's payload is destroyed the instant the
-        value passes through the wider float — and no later code can recover it.
-        A port on such a target therefore "**MUST** provide a raw-wire-bytes
-        path for bit-exact consumers (transcode, round-trip, any re-encode) that
-        re-emits those bytes **verbatim**" and "**MUST NOT** re-encode an
-        ``fp32`` from the widened value".
-
-        (This port *also* preserves an sNaN through the widened ``float``, by
-        doing the conversion on the bit pattern by hand rather than letting the
-        hardware quiet it — so :meth:`on_float32` is bit-exact here today. That
-        is a property of this implementation on this platform; the raw channel
-        is the guarantee.)
+        an unsigned 32-bit integer, exactly as it lay on the wire, a NaN's
+        included. :meth:`sofab.Encoder.write_float32_bits` writes it back, except
+        that a NaN goes out as the canonical one: NaN has one encoding
+        (CORELIB_PLAN §4.6), and its sign and payload carry no meaning.
 
         The array twin is :meth:`on_float32_array_bits`.
         """
@@ -406,11 +392,7 @@ class Visitor:
         :meth:`on_float32_array`. ``payload`` is a read-only ``memoryview`` of
         exactly ``4 * count`` little-endian bytes — the array's payload as it
         lay on the wire — and :meth:`sofab.Encoder.write_float32_array_bits`
-        puts it back verbatim.
-
-        §6.5's requirement is stated over "**every** ``fp32`` position — a
-        **scalar** ``fp32`` (§4.6) **and** each element of an ``fp32`` array
-        (§4.8)", so the scalar channel alone would not meet it.
+        writes it back, with every NaN element canonical.
 
         **The bytes do not outlive the call.** They are the caller's own input,
         borrowed for the duration of this callback exactly as a fed chunk is

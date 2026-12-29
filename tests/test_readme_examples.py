@@ -216,30 +216,33 @@ def test_float_array_begin_example_fills_the_destination(readme: str) -> None:
     assert got == [(6, [9.0])], "id 5 went to the destination, not the hook"
 
 
-def test_bit_exact_float_example_round_trips_a_signaling_nan(readme: str) -> None:
-    """The transcoder in the README must reproduce the wire bytes exactly —
-    which is the whole reason §6.5 requires the channel it uses."""
+def test_raw_fp32_example_transcodes(readme: str) -> None:
+    """The transcoder in the README reproduces the wire bytes, except that a NaN
+    comes out as the canonical one (§4.6)."""
     from sofab import Decoder, Status, Visitor
 
     out = Encoder()
     ns: dict = {"Visitor": Visitor, "out": out}
     _run_readme_block(
-        readme, "#### Bit-exact floats: `on_float32_bits` and `write_float32_bits`", ns
+        readme, "#### Raw `fp32` bits: `on_float32_bits` and `write_float32_bits`", ns
     )
 
-    # A signaling NaN, which a widening conversion would quiet.
-    snan = bytes.fromhex("0100807f")
+    pi, snan, nan = (bytes.fromhex(h) for h in ("db0f4940", "0100807f", "0000c07f"))
     one = Encoder()
     one.write_float32(7, 0.0)
     one.flush()
     other = Encoder()
-    other.write_float32_array(8, [0.0])
+    other.write_float32_array(8, [0.0, 0.0])
     other.flush()
-    wire = one.getvalue()[:-4] + snan + other.getvalue()[:-4] + snan
+
+    def message(scalar: bytes, *array: bytes) -> bytes:
+        return one.getvalue()[:-4] + scalar + other.getvalue()[:-8] + b"".join(array)
+
+    wire = message(snan, pi, snan) + message(pi, snan, pi)
 
     assert Decoder(**NO_CAPS, visitor=ns["Transcoder"]()).feed(wire) is Status.COMPLETE
     out.flush()
-    assert out.getvalue() == wire
+    assert out.getvalue() == message(nan, pi, nan) + message(pi, nan, pi)
 
 
 def test_collectors_example_runs_and_decodes(readme: str) -> None:
