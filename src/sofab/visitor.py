@@ -326,8 +326,7 @@ class Visitor:
         that only wants one returns ``None`` for the other.
 
         Slots are 8 bytes for both subtypes because a Python ``float`` is a
-        double and that is what the values become. A consumer that wants an
-        ``fp32``'s **wire bits** takes :meth:`on_float32_array_bits` instead.
+        double and that is what the values become.
 
         Called again for the same array if a chunk boundary suspends the read,
         so return the same answer each time.
@@ -350,21 +349,7 @@ class Visitor:
 
         The value is a Python ``float`` — a C ``double`` — because Python has no
         other float. Every NaN pattern is accepted and arrives as a NaN
-        (CORELIB_PLAN §6.5). A consumer that wants the wire bits themselves takes
-        :meth:`on_float32_bits` instead.
-        """
-
-    def on_float32_bits(self, field_id: int, bits: int) -> None:
-        """The **raw wire bits** of a 32-bit float field, as an ``int``.
-
-        Override this and the decoder calls it *instead of* :meth:`on_float32`
-        for every scalar ``fp32``. ``bits`` is the little-endian payload read as
-        an unsigned 32-bit integer, exactly as it lay on the wire, a NaN's
-        included. :meth:`sofab.Encoder.write_float32_bits` writes it back, except
-        that a NaN goes out as the canonical one: NaN has one encoding
-        (CORELIB_PLAN §4.6), and its sign and payload carry no meaning.
-
-        The array twin is :meth:`on_float32_array_bits`.
+        (CORELIB_PLAN §6.5); its sign and payload have no meaning and are not kept.
         """
 
     def on_float64(self, field_id: int, value: float) -> None:
@@ -384,24 +369,6 @@ class Visitor:
 
     def on_float32_array(self, field_id: int, values: list[float]) -> None:
         """Handle a decoded 32-bit float array field."""
-
-    def on_float32_array_bits(self, field_id: int, count: int, payload: Any) -> None:
-        """The **raw wire bytes** of a 32-bit float array, undecoded.
-
-        Override this and the decoder calls it *instead of*
-        :meth:`on_float32_array`. ``payload`` is a read-only ``memoryview`` of
-        exactly ``4 * count`` little-endian bytes — the array's payload as it
-        lay on the wire — and :meth:`sofab.Encoder.write_float32_array_bits`
-        writes it back, with every NaN element canonical.
-
-        **The bytes do not outlive the call.** They are the caller's own input,
-        borrowed for the duration of this callback exactly as a fed chunk is
-        (§6, chunk lifetime), and a handler that still needs them afterwards
-        copies them. That is §6.7's second route — "the codec passes the value
-        through the callback … and the caller copies it. The second route is not
-        a view" — and it is why nothing is allocated to deliver an array of any
-        length.
-        """
 
     def on_float64_array(self, field_id: int, values: list[float]) -> None:
         """Handle a decoded 64-bit float array field."""

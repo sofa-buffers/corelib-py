@@ -21,10 +21,9 @@ import struct
 import pytest
 from vectors import DECODER_ENGINES as DECODERS
 from vectors import ENCODER_ENGINES as ENCODERS
-from vectors import NO_CAPS, Status, capped
+from vectors import NO_CAPS, Status
 
-from sofab import Binding, Encoder, SofaArgumentError, Visitor
-from sofab._core import _RAW_WINDOW, _unpack_f32_bits, unpack_f32
+from sofab import Binding, Visitor
 
 CANONICAL = {4: bytes.fromhex("0000c07f"), 8: bytes.fromhex("000000000000f87f")}
 
@@ -298,56 +297,6 @@ def test_the_callers_list_is_left_alone(writer, enc_cls):
     assert [struct.pack("<d", v) for v in elems] == [_raw(b, 8) for b in F64_NANS.values()]
 
 
-# --- encode, from raw fp32 bits -------------------------------------------------
-
-
-@each_encoder
-@each_buffer
-def test_raw_scalar_bits_are_canonical_or_exact(size, enc_cls):
-    for bits in (*F32_NANS.values(), *F32_EXACT.values()):
-        raw = _raw(bits, 4)
-        wire = _wire(enc_cls, lambda e, b=bits: e.write_float32_bits(7, b), size=size)
-        assert wire == _frame(_canonicalized(raw, 4), 4), hex(bits)
-
-
-@each_encoder
-@each_buffer
-@pytest.mark.parametrize("kind", [bytes, bytearray, memoryview])
-def test_a_raw_array_payload_is_canonical_or_exact(kind, size, enc_cls):
-    exact = list(F32_EXACT.values())
-    payload = b"".join(
-        _raw(exact[i % len(exact)], 4) + _raw(bits, 4)
-        for i, bits in enumerate(list(F32_NANS.values()) * 2)
-    )
-    given = kind(payload)
-    wire = _wire(enc_cls, lambda e: e.write_float32_array_bits(7, given), size=size)
-    assert wire == _array_frame(_canonicalized(payload, 4), 4)
-    assert bytes(given) == payload, "the caller's buffer must not be written to"
-
-
-@each_encoder
-def test_a_nan_is_found_at_every_position_of_a_raw_payload(enc_cls):
-    one, nan = _raw(0x3FC00000, 4), _raw(F32_NANS["signaling, lowest bit"], 4)
-    window = _RAW_WINDOW // 4  # elements the pure engine looks at per pass
-    lengths = [(n, range(n)) for n in range(1, 10)]
-    lengths += [
-        (n, (0, window - 1, window, n - 1)) for n in (window + 1, 2 * window, 2 * window + 3)
-    ]
-    for n, positions in lengths:
-        for at in positions:
-            payload = one * at + nan + one * (n - at - 1)
-            wire = _wire(enc_cls, lambda e, p=payload: e.write_float32_array_bits(7, p))
-            assert wire == _array_frame(_canonicalized(payload, 4), 4), (n, at)
-
-
-@each_encoder
-def test_a_raw_payload_without_a_nan_goes_out_as_it_is(enc_cls):
-    payload = b"".join(_raw(b, 4) for b in F32_EXACT.values()) * 40
-    for size in (None, 9000, 1):
-        wire = _wire(enc_cls, lambda e: e.write_float32_array_bits(7, payload), size=size)
-        assert wire == _array_frame(payload, 4)
-
-
 # --- decode, then re-encode -----------------------------------------------------
 
 
@@ -493,131 +442,3 @@ def _reencode_message(wire: bytes, dec_cls, enc_cls) -> bytes:
     assert dec_cls(**NO_CAPS, visitor=t).feed(wire) is Status.COMPLETE
     enc = t.enc
     return enc.getvalue()
-
-
-def test_unpack_f32_bits_matches_struct_on_ordinary_values():
-    """The raw-bit widening agrees with the ordinary one on every non-NaN value.
-
-    ``_unpack_f32_bits`` exists for NaNs: the public helpers reach
-    its bit path only for a NaN and take ``struct``'s exact conversion otherwise,
-    so its own non-NaN fallback is what any future caller that skips that test
-    would land in. Pin the two to each other — a bit path that quietly disagreed
-    on ordinary values would be a landmine for the next caller — comparing the
-    raw doubles, so ``-0.0`` and the infinities are compared by bits and not by
-    ``==``.
-    """
-    for hexbits in ("0000803f", "00000080", "0000807f", "000080ff", "ffff7f7f", "00000000"):
-        raw = bytes.fromhex(hexbits)
-        via_bits = _unpack_f32_bits(int.from_bytes(raw, "little"))
-        assert struct.pack("<d", via_bits) == struct.pack("<d", unpack_f32(raw)), hexbits
-
-
-# --- the raw fp32 channel -------------------------------------------------------
-#
-# ``on_float32_bits`` / ``on_float32_array_bits`` hand over the bits as received, a
-# NaN's included, and the raw writers above put them back with every NaN canonical.
-
-
-class _BitTaker(Visitor):
-    """A consumer of wire bits: it never sees a ``float``."""
-
-    def __init__(self) -> None:
-        self.scalars: list[tuple[int, int]] = []
-        self.arrays: list[tuple[int, int, bytes]] = []
-        self.values: list[float] = []
-
-    def on_float32(self, field_id, value):  # pragma: no cover - must not fire
-        self.values.append(value)
-
-    def on_float32_array(self, field_id, values):  # pragma: no cover
-        self.values.extend(values)
-
-    def on_float32_bits(self, field_id, bits):
-        self.scalars.append((field_id, bits))
-
-    def on_float32_array_bits(self, field_id, count, payload):
-        # The bytes stop being valid when this returns (§6.7), so copy.
-        self.arrays.append((field_id, count, bytes(payload)))
-
-
-RAW_PAYLOAD = b"".join(_raw(b, 4) for b in (*F32_NANS.values(), *F32_EXACT.values()))
-
-
-@each_encoder
-@each_decoder
-def test_a_scalar_fp32_reaches_a_bit_consumer_as_wire_bits(dec_cls, enc_cls):
-    for bits in (*F32_NANS.values(), *F32_EXACT.values()):
-        raw = _raw(bits, 4)
-        taker = _BitTaker()
-        assert dec_cls(**NO_CAPS, visitor=taker).feed(_frame(raw, 4)) is Status.COMPLETE
-        assert taker.values == [], "the raw channel must replace the value one"
-        assert taker.scalars == [(7, bits)]
-
-        out = enc_cls()
-        out.write_float32_bits(*taker.scalars[0])
-        assert out.getvalue() == _frame(_canonicalized(raw, 4), 4)
-
-
-@each_encoder
-@each_decoder
-@pytest.mark.parametrize("step", [3, 1 << 20], ids=["chunked", "whole"])
-def test_every_element_of_an_fp32_array_reaches_it_as_wire_bits(step, dec_cls, enc_cls):
-    """Whole, and split across fed chunks: the handler gets the same bytes."""
-    taker = _BitTaker()
-    dec = dec_cls(**capped(reassembly=bytearray(256)), visitor=taker)
-    _feed(dec, _array_frame(RAW_PAYLOAD, 4), step)
-    assert taker.values == []
-    ((field_id, count, payload),) = taker.arrays
-    assert (field_id, count, payload) == (7, len(RAW_PAYLOAD) // 4, RAW_PAYLOAD)
-
-    out = enc_cls()
-    out.write_float32_array_bits(field_id, payload)
-    assert out.getvalue() == _array_frame(_canonicalized(RAW_PAYLOAD, 4), 4)
-
-
-@pytest.mark.parametrize("dec_cls", DECODERS)
-def test_the_raw_array_view_does_not_outlive_the_callback(dec_cls):
-    """§6.7: "validity ends when the callback returns". The view is released on
-    the way out, so a handler that kept it holds a released one rather than a
-    window onto the decoder's buffer."""
-    kept: list = []
-
-    class Keeper(Visitor):
-        def on_float32_array_bits(self, field_id, count, payload):
-            kept.append(payload)
-
-    enc = Encoder()
-    enc.write_float32_array(2, [1.0, 2.0])
-    enc.flush()
-    assert dec_cls(**NO_CAPS, visitor=Keeper()).feed(enc.getvalue()) is Status.COMPLETE
-    with pytest.raises(ValueError):
-        bytes(kept[0])
-
-
-@pytest.mark.parametrize("enc_cls", ENCODERS)
-def test_the_raw_writes_refuse_what_they_cannot_represent(enc_cls):
-    """§6.3: a caller mistake is ``InvalidArgument``."""
-    enc = enc_cls()
-    with pytest.raises(SofaArgumentError):
-        enc.write_float32_bits(1, 1 << 32)
-    with pytest.raises(SofaArgumentError):
-        enc.write_float32_bits(1, -1)
-    with pytest.raises(SofaArgumentError):
-        enc.write_float32_bits(1, 1.0)
-    with pytest.raises(SofaArgumentError):
-        enc.write_float32_array_bits(1, b"\x00\x00\x00")
-    with pytest.raises(SofaArgumentError):
-        enc.write_float32_array_bits(1, b"\x00\x00\x00\x00", count=2)
-
-
-@pytest.mark.parametrize("enc_cls", ENCODERS)
-def test_an_empty_raw_fp32_array_still_carries_its_fixlen_word(enc_cls):
-    """§4.8: the ``fixlen_word`` is present even when the array is empty, so an
-    empty fp32 and an empty fp64 array stay distinguishable."""
-    raw = enc_cls()
-    raw.write_float32_array_bits(1, b"")
-    raw.flush()
-    ordinary = enc_cls()
-    ordinary.write_float32_array(1, [])
-    ordinary.flush()
-    assert raw.getvalue() == ordinary.getvalue()

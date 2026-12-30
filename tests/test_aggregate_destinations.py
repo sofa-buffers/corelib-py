@@ -16,8 +16,7 @@ aggregate, and requires one of them:
 ``fp64`` array had neither, on the only surface §5.3.1 permits, so the wire
 still sized an allocation inside the codec with *both* documented opt-outs
 taken. This file covers the two hooks that close that: ``on_string_begin`` and
-``on_float_array_begin``. (``fp32`` arrays additionally have a raw route,
-``on_float32_array_bits``, in ``tests/test_float_nan_bits.py``.)
+``on_float_array_begin``.
 """
 
 from __future__ import annotations
@@ -350,20 +349,22 @@ def test_a_non_byte_string_destination_is_refused(dec_cls):
 
 
 @pytest.mark.parametrize("dec_cls", DECODERS)
-def test_a_capped_fp32_array_still_reaches_the_raw_route_verdict(dec_cls):
-    """The raw route builds nothing of the decoder's, but the handler has not
-    been asked and the wire still chose the length, so the cap governs it the
-    way it always did (§6.2.1)."""
+@pytest.mark.parametrize("width", [4, 8])
+def test_a_capped_float_array_is_refused_before_it_is_built(width, dec_cls):
+    """With no destination the decoder would have to build a list as long as the wire
+    says, so the cap answers first (§6.2.1)."""
 
-    class Raw(Visitor):
-        def on_float32_array_bits(self, field_id, count, payload):  # pragma: no cover
-            raise AssertionError("the cap must fire before the handler is asked")
+    class Values(Visitor):
+        def on_float32_array(self, field_id, values):  # pragma: no cover
+            raise AssertionError("the cap must fire first")
+
+        on_float64_array = on_float32_array
 
     from sofab import SofaLimitError
 
-    wire = _farray_wire(Encoder, [1.0] * 8, 4)
+    wire = _farray_wire(Encoder, [1.0] * 8, width)
     with pytest.raises(SofaLimitError):
-        dec_cls(reassembly=ROOMY_REASSEMBLY, max_dyn_blob_len=FIXLEN_MAX, max_dyn_string_len=FIXLEN_MAX, visitor=Raw(), max_dyn_array_count=4).feed(wire)
+        dec_cls(reassembly=ROOMY_REASSEMBLY, max_dyn_blob_len=FIXLEN_MAX, max_dyn_string_len=FIXLEN_MAX, visitor=Values(), max_dyn_array_count=4).feed(wire)
 
 
 @pytest.mark.parametrize("dec_cls", DECODERS)
@@ -401,20 +402,6 @@ def test_a_nan_survives_the_binding_float_array_path(dec_cls):
         out.write_float32_array(1, got)
         out.flush()
         assert out.getvalue() == head + canonical + ordinary * (count - 2) + canonical, count
-
-
-@pytest.mark.parametrize("enc_cls", ENCODERS)
-def test_a_sticky_encoder_records_a_bad_raw_float_write_instead_of_raising(enc_cls):
-    """Sticky mode latches the first failure and turns every later write into a
-    no-op; the raw fp32 writes obey it like every other."""
-    enc = enc_cls(sticky=True)
-    enc.write_float32_bits(1, 1 << 32)
-    assert isinstance(enc.error, SofaArgumentError)
-    enc.write_float32_bits(1, 0)             # skipped: the failure is latched
-    enc.write_float32_array_bits(1, b"")     # skipped too
-    enc.write_unsigned(2, 7)
-    enc.flush()
-    assert enc.getvalue() == b""
 
 
 # --- the validator behind the string destination ----------------------------

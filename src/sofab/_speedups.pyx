@@ -698,8 +698,6 @@ cdef object _BASE_ON_ARRAY_BEGIN = _Visitor.on_array_begin
 cdef object _BASE_ON_BLOB_BEGIN = _Visitor.on_blob_begin
 cdef object _BASE_ON_STRING_BEGIN = _Visitor.on_string_begin
 cdef object _BASE_ON_FARRAY_BEGIN = _Visitor.on_float_array_begin
-cdef object _BASE_ON_F32_BITS = _Visitor.on_float32_bits
-cdef object _BASE_ON_F32_ARRAY_BITS = _Visitor.on_float32_array_bits
 cdef object _BASE_ON_SCHEMA_BOUND = _Visitor.on_schema_bound
 cdef object _BASE_DESTINATIONS = _Visitor.destinations
 # S5.3.1: one decode surface. A `binding` is compiled to a Visitor by this
@@ -1700,28 +1698,6 @@ cdef class Encoder:
         _pack_f32(value, buf)
         self._write_fixlen_raw(field_id, buf, 4, _ST_FP32)
 
-    @cython.always_allow_keywords(True)
-    def write_float32_bits(self, object field_id, object bits):
-        # An fp32 written from its raw wire bits: no float is constructed, and
-        # the bits go out as they are unless they are a NaN, which has one
-        # encoding (S6.5). Mirrors sofab.encoder.Encoder.write_float32_bits.
-        cdef unsigned char buf[4]
-        cdef uint64_t raw
-        cdef object value
-        if not self._begin():
-            return
-        try:
-            value = bits if type(bits) is int else _index_arg(bits, _WHAT_U)
-            if value < 0 or value > 0xFFFFFFFF:
-                raise SofaArgumentError(
-                    "fp32 bits %s out of range 0..4294967295" % value)
-            raw = <uint64_t>value
-        except SofaError as exc:
-            self._fail(exc)
-            return
-        _store_f32(_canonical_f32(<uint32_t>raw), buf)
-        self._write_fixlen_raw(field_id, buf, 4, _ST_FP32)
-
     def write_float64(self, object field_id, double value):
         cdef unsigned char buf[8]
         _pack_f64(value, buf)
@@ -2101,45 +2077,6 @@ cdef class Encoder:
     def write_float64_array_bounded(self, object field_id, values, object cap, /):
         self._write_float_array(field_id, values, _ST_FP64, 8, cap)
 
-    @cython.always_allow_keywords(True)
-    def write_float32_array_bits(self, object field_id, object payload, count=None):
-        # The array half of write_float32_bits: the payload goes out as one block
-        # unless it holds a NaN, and element by element, each NaN canonical, if
-        # it does (S6.5). Mirrors the pure engine.
-        cdef Py_buffer view
-        cdef Py_ssize_t n, have, i
-        cdef const unsigned char* p
-        cdef unsigned char elem[4]
-        if not self._begin():
-            return
-        try:
-            PyObject_GetBuffer(payload, &view, PyBUF_SIMPLE)
-            try:
-                n = view.len
-                if n % 4:
-                    raise SofaArgumentError(
-                        "an fp32 array payload of %d bytes is not a whole "
-                        "number of 4-byte elements" % n)
-                have = n // 4
-                if count is not None and <Py_ssize_t>count != have:
-                    raise SofaArgumentError(
-                        "count=%s does not match the %d elements %d payload "
-                        "bytes carry" % (count, have, n))
-                self._array_header(field_id, _WT_ARRAY_FIXLEN, have)
-                # S4.8: the fixlen_word is always present, empty array included.
-                self._emit_varint((<uint64_t>4 << 3) | <uint64_t>_ST_FP32)
-                p = <const unsigned char*>view.buf
-                if _f32_payload_has_nan(p, have):
-                    for i in range(have):
-                        _store_f32(_canonical_f32(_load_f32(p + i * 4)), elem)
-                        self._put(elem, 4)
-                elif n:
-                    self._put(p, <size_t>n)
-            finally:
-                PyBuffer_Release(&view)
-        except SofaError as exc:
-            self._fail(exc)
-
     cdef int _write_float_array(self, object field_id, values, int subtype,
                                 int elem_size, object cap) except -1:
         if not self._begin():
@@ -2433,33 +2370,11 @@ cdef inline Py_ssize_t _pack_f64_fours(list seq, Py_ssize_t start, Py_ssize_t co
         i += 4
     return i
 
-cdef inline bint _f32_payload_has_nan(const unsigned char* p,
-                                      Py_ssize_t count) noexcept nogil:
-    # No early exit, so the compiler can vectorise it: adding 0x007FFFFF carries
-    # into bit 31 for a NaN and for nothing else.
-    cdef uint32_t seen = 0
-    cdef Py_ssize_t i
-    for i in range(count):
-        seen |= (_load_f32(p + i * 4) & <uint32_t>0x7FFFFFFF) + <uint32_t>0x007FFFFF
-    return (seen >> 31) != 0
-
 cdef inline double _unpack_f32(const unsigned char* p) noexcept nogil:
     cdef uint32_t bits = (<uint32_t>p[0]) | (<uint32_t>p[1] << 8) | \
                          (<uint32_t>p[2] << 16) | (<uint32_t>p[3] << 24)
     cdef float f
-    cdef uint64_t dbits
-    cdef double d
-    # Any NaN is accepted and delivered as a NaN (§6.5), here with the received
-    # bits: a hardware fp32->fp64 widening would quiet a signaling one, so a NaN
-    # is widened by hand. The 23-bit fp32 mantissa (top bit = is-quiet) maps to
-    # the top 23 bits of the fp64 mantissa (<< 29). Every other value widens
-    # exactly via the cast below.
-    if (bits & <uint32_t>0x7F800000) == <uint32_t>0x7F800000 and \
-       (bits & <uint32_t>0x007FFFFF):
-        dbits = (<uint64_t>(bits >> 31) << 63) | (<uint64_t>0x7FF << 52) | \
-                (<uint64_t>(bits & <uint32_t>0x007FFFFF) << 29)
-        memcpy(&d, &dbits, 8)
-        return d
+    # Exact for every value. A NaN stays a NaN; which one has no meaning (§6.5).
     memcpy(&f, &bits, 4)
     return <double>f
 
@@ -2854,8 +2769,6 @@ cdef class Decoder:
     cdef bint _wants_blob_begin
     cdef bint _wants_string_begin
     cdef bint _wants_farray_begin
-    cdef bint _wants_f32_bits
-    cdef bint _wants_f32_array_bits
     # The handlers a descent suspended: sized in __cinit__ from MAX_DEPTH and
     # never grown, which is what S6.6 asks of the codec's bounded working state.
     #
@@ -3161,11 +3074,6 @@ cdef class Decoder:
             type(visitor).on_string_begin is not _BASE_ON_STRING_BEGIN)
         self._wants_farray_begin = (
             type(visitor).on_float_array_begin is not _BASE_ON_FARRAY_BEGIN)
-        # The raw fp32 channel, opt-in by override -- see the pure engine.
-        self._wants_f32_bits = (
-            type(visitor).on_float32_bits is not _BASE_ON_F32_BITS)
-        self._wants_f32_array_bits = (
-            type(visitor).on_float32_array_bits is not _BASE_ON_F32_ARRAY_BITS)
         return 0
 
     cdef inline void _rebind(self, object newbuf):
@@ -3780,18 +3688,6 @@ cdef class Decoder:
             return self._mismatch()
         return _unpack_f32(self._take_fixlen_ptr(4))
 
-    cdef object _float32_bits(self):
-        # The raw little-endian wire bits of the pending fp32, as an int, with no
-        # float on the way.
-        cdef const unsigned char* p
-        cdef uint32_t bits
-        if self._pk != _PEND_FIXLEN or self._pend_subtype != _ST_FP32:
-            return self._mismatch()
-        p = self._take_fixlen_ptr(4)
-        bits = (<uint32_t>p[0] | (<uint32_t>p[1] << 8)
-                | (<uint32_t>p[2] << 16) | (<uint32_t>p[3] << 24))
-        return PyLong_FromUnsignedLongLong(<uint64_t>bits)
-
     cdef object _float64(self):
         if self._pk != _PEND_FIXLEN or self._pend_subtype != _ST_FP64:
             return self._mismatch()
@@ -3896,20 +3792,6 @@ cdef class Decoder:
         self._pk = _PEND_NONE   # committed only once the payload is in hand
         return out
 
-    cdef bytes _take_farray_payload(self):
-        # Read the pending fixlen array's payload inside a resume transaction: an
-        # array whose payload has not fully arrived stays pending and re-readable
-        # from its first payload byte (§5.2). Like the varint arrays, the pending
-        # value is cleared only once the payload is in hand — the count and
-        # element width stay in the decoder's C fields rather than being handed
-        # back through a tuple nobody outlives. The whole tag is already matched
-        # by the caller (§7.3).
-        cdef bytes data
-        self._arm()
-        data = self._read_exact(self._farray_nbytes(self._pend_count, self._pend_size))
-        self._pk = _PEND_NONE   # committed only once the payload is in hand
-        return data
-
     cdef const unsigned char* _take_farray_ptr(self) except NULL:
         # _take_fixlen_ptr for a fixlen-array payload: the bytes in place where
         # they are already buffered, and _read_exact parked in _spill where they
@@ -3968,47 +3850,6 @@ cdef class Decoder:
         # past the read would keep a wire-sized bytes alive for no reader.
         self._spill = None
         return out
-
-    cdef int _visit_farray_bits(self, object visitor, object fid) except -1:
-        # Hand an fp32 array's payload over as raw wire bytes. Nothing is
-        # decoded and nothing sized by the wire is allocated:
-        # the payload is passed through the callback, which is S6.7's second
-        # route -- the bytes are the caller's own input and stop being valid
-        # when the callback returns. The view is *released* on the way out, so
-        # that is enforced rather than merely documented.
-        cdef Py_ssize_t count = <Py_ssize_t>self._pend_count
-        cdef Py_ssize_t nbytes
-        cdef object view
-        cdef bytes data
-        if self._pk == _PEND_LIMIT:
-            # Nothing of this decoder's is at stake here, but the handler has
-            # not been asked and cannot refuse -- unlike on_blob_begin, which is
-            # offered the length first. The wire still chose how much has to be
-            # contiguous before the callback can see it, so the configured
-            # ceiling governs the route the way it always did (S6.2.1). The pure
-            # engine does the same.
-            raise SofaLimitError(self._limit_msg)
-        nbytes = self._farray_nbytes(self._pend_count, self._pend_size)
-        if self._n - self._pos >= nbytes:
-            # Already buffered, which is the ordinary case: the view is made
-            # straight over the fed bytes, so an array of any length costs one
-            # handle and no copy.
-            view = PyMemoryView_FromMemory(<char*>(self._p + self._pos),
-                                           nbytes, PyBUF_READ)
-            self._pos += nbytes
-            self._pk = _PEND_NONE
-        else:
-            # Mid-payload on a chunk-fed reader: the pieces have to be joined
-            # before the handler can see them whole, which is what
-            # _take_farray_payload does (and it suspends if they have not all
-            # arrived).
-            data = self._take_farray_payload()
-            view = memoryview(data).toreadonly()
-        try:
-            visitor.on_float32_array_bits(fid, count, view)
-        finally:
-            view.release()
-        return 0
 
     cdef object _read_float32_array(self):
         return self._read_farray(_ST_FP32, 4)
@@ -4956,11 +4797,7 @@ cdef class Decoder:
             visitor.on_signed(fid, self._signed())
         elif t == _WT_FIXLEN:
             if st == _ST_FP32:
-                if self._wants_f32_bits:
-                    # The handler asked for the wire bits instead of the value.
-                    visitor.on_float32_bits(fid, self._float32_bits())
-                else:
-                    visitor.on_float32(fid, self._float32())
+                visitor.on_float32(fid, self._float32())
             elif st == _ST_FP64:
                 visitor.on_float64(fid, self._float64())
             elif st == _ST_STRING:
@@ -5002,9 +4839,7 @@ cdef class Decoder:
         elif t == _WT_ARRAY_SIGNED:
             self._visit_varints(visitor, fid, t, True)
         elif st == _ST_FP32:
-            if self._wants_f32_array_bits:
-                self._visit_farray_bits(visitor, fid)
-            elif not self._visit_farray_into(visitor, fid, 4):
+            if not self._visit_farray_into(visitor, fid, 4):
                 visitor.on_float32_array(fid, self._read_float32_array())
         elif not self._visit_farray_into(visitor, fid, 8):
             visitor.on_float64_array(fid, self._read_float64_array())

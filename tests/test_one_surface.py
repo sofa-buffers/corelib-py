@@ -497,60 +497,53 @@ def test_a_skipped_field_is_never_asked(engine):
     assert rec.asked == []
 
 
-# --- the one combination a single surface cannot serve -----------------------
+# --- a table and a visitor side by side -----------------------
 
 
 @pytest.mark.parametrize("engine", ENGINES)
-def test_the_fp32_channel_is_per_field_not_per_decoder(engine):
-    """The raw-bits channel is chosen by overriding the hook, and a table
-    entry is a declaration about *its own* field.
-
-    So the combination is well defined rather than ambiguous: a field the table
-    names gets the widened double in its slot -- that is what the table asked
-    for -- and a field it does not name reaches the fallback, which asked for the
-    bits. Different fields, different declarations, and no field is ever offered
-    both.
-    """
+def test_a_bound_fp32_and_an_unbound_one_go_their_own_ways(engine):
+    """A table entry is a declaration about *its own* field: the one it names gets
+    the double in its slot, the one it does not name reaches the visitor."""
     enc = Encoder()
     enc.write_float32(1, 1.5)     # bound: widened into the slot
-    enc.write_float32(2, 2.5)     # unbound: raw bits to the fallback
+    enc.write_float32(2, 2.5)     # unbound: to the fallback
     msg = bytes(enc.getvalue())
 
-    class Bits(Visitor):
+    class Values(Visitor):
         def __init__(self):
-            self.bits = []
+            self.seen = []
 
-        def on_float32_bits(self, field_id, bits):
-            self.bits.append((field_id, bits))
+        def on_float32(self, field_id, value):
+            self.seen.append((field_id, value))
 
-    sink = Bits()
+    sink = Values()
     words = bytearray(8)
     b = Binding().float32(1, at=0)
     assert engine(**NO_CAPS, binding=b, words=words, visitor=sink).feed(msg) is Status.COMPLETE
     assert memoryview(words).cast("d")[0] == 1.5
-    assert sink.bits == [(2, 0x40200000)]
+    assert sink.seen == [(2, 2.5)]
 
 
 @pytest.mark.parametrize("engine", ENGINES)
-def test_the_fp32_array_channel_is_per_field_too(engine):
+def test_the_same_holds_for_an_fp32_array(engine):
     enc = Encoder()
     enc.write_float32_array(1, [1.5, 2.5])
     enc.write_float32_array(2, [3.5])
     msg = bytes(enc.getvalue())
 
-    class ArrayBits(Visitor):
+    class Values(Visitor):
         def __init__(self):
             self.seen = []
 
-        def on_float32_array_bits(self, field_id, count, payload):
-            self.seen.append((field_id, count, bytes(payload)))
+        def on_float32_array(self, field_id, values):
+            self.seen.append((field_id, values))
 
-    sink = ArrayBits()
+    sink = Values()
     words = bytearray(16)
     b = Binding().float32_array(1, at=0, cap=2)
     assert engine(**NO_CAPS, binding=b, words=words, visitor=sink).feed(msg) is Status.COMPLETE
     assert list(memoryview(words).cast("d")) == [1.5, 2.5]
-    assert [(fid, n) for fid, n, _ in sink.seen] == [(2, 1)]
+    assert sink.seen == [(2, [3.5])]
 
 
 def test_both_engines_settle_a_declared_bound_the_same_way():

@@ -369,31 +369,7 @@ class Handler(Visitor):
         return self.samples if field_id == 5 else None
 ```
 
-An `array("f")` is refused rather than silently narrowed. A consumer that wants
-an `fp32`'s **wire bits** takes `on_float32_array_bits` instead — see
-*Raw `fp32` bits* below.
-
-#### Raw `fp32` bits: `on_float32_bits` and `write_float32_bits`
-
-Python's only float is a double, so an `fp32` is widened on the way in and
-narrowed on the way out. A visitor that has no use for the value, such as a
-transcoder, can take the wire bits and skip both conversions:
-
-```python
-class Transcoder(Visitor):
-    def on_float32_bits(self, field_id, bits):        # instead of on_float32
-        out.write_float32_bits(field_id, bits)        # no float in between
-
-    def on_float32_array_bits(self, field_id, count, payload):
-        out.write_float32_array_bits(field_id, payload)
-```
-
-Both hooks are opt-in by override, and both replace their value-carrying twin
-for every `fp32` the message holds. They hand over the bits as received, a NaN's
-included. The two writers put every value back unchanged except a NaN, which goes
-out as `0x7FC00000` like everywhere else. `payload` is a read-only view of the
-bytes you fed; it is released when the callback returns, so copy what you need to
-keep. A producer that has a value rather than bytes writes `write_float32`.
+An `array("f")` is refused rather than silently narrowed.
 
 #### Bounding what a decode holds: `reassembly`
 
@@ -675,11 +651,8 @@ What follows from the caller owning the storage:
   per message costs no recompilation.
 
 A `Binding` and a `Visitor` compose: bind the fields you know, the visitor gets
-the rest — every hook, including the *begin* destinations and the raw `fp32`
-channel. A declaration is about *its own* field, so the two never collide: an
-`fp32` the table names lands in its slot as the widened `double` the table asked
-for, and one it does not name reaches `on_float32_bits` if the visitor overrides
-it. The same holds for scopes: a sequence the table names is the table's, so the
+the rest — every hook, including the *begin* destinations. A declaration is about
+*its own* field, so the two never collide. The same holds for scopes: a sequence the table names is the table's, so the
 visitor hears neither its `on_sequence_begin` nor its `on_sequence_end` — begins
 and ends always pair up, which is what lets a flat visitor track its depth.
 
@@ -934,10 +907,6 @@ destination back, the decoder itself has to build a `str`, a `bytes` or a list,
 and the only size it could build one from is the wire's. That allocation is
 refused on the count/length word, before a payload byte is read.
 
-`on_float32_array_bits` is the one route that is **not** in that list: it hands
-over the wire bytes without asking, so the handler has no place to refuse and
-the configured ceiling stays the only one.
-
 The ceiling on a buffer you supply is that buffer's own size. Too short for what
 the hook was told, and the decoder refuses it — `SofaArgumentError`
 (`InvalidArgument`), never a silent truncation and never a resize. That is a fact
@@ -995,11 +964,6 @@ is copied, and is never grown. A `string_into` payload is still validated as
 UTF-8 (§6.7.2). With `string_into`/`blob_into` a whole message — scalars,
 arrays, strings and blobs — decodes without a single allocation the sender chose.
 
-`fp32` additionally has a raw channel — `on_float32_bits` and
-`on_float32_array_bits`, paired with `Encoder.write_float32_bits` /
-`write_float32_array_bits` — for a consumer that wants the wire bits rather than
-the value.
-
 **Where this port stands against CORELIB_PLAN §6.6, stated plainly.** The codec
 allocates nothing a wire number sizes on the paths above — encode, a `Binding`
 decode, and a visitor decode that takes the destination routes — and
@@ -1024,10 +988,7 @@ the API looks like.
 
 * **Decode: no value outlives the callback, and nothing is aliased.** A handler
   receives a fresh `str`, independent `bytes`, a fresh `int`/`float` or a new
-  `list`, and every one of them stays valid after the decoder advances. The one
-  exception is `on_float32_array_bits`, which is §6.7's pass-through route: it is
-  handed a read-only view of the bytes *you* fed, and the view is **released**
-  when the callback returns, so it cannot be kept by accident.
+  `list`, and every one of them stays valid after the decoder advances.
 * **Decode: a chunk-straddling construct is joined in one bounded buffer.**
   `Decoder(reassembly=…)` takes a `bytearray` you supply, or an `int` for the
   decoder to size one from at construction. It is **required** and has no
