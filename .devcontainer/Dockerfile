@@ -71,10 +71,14 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 # pipx + uv (fast Python package/venv manager)
+#
+# --ignore-installed, here and below: Ubuntu's python3-pip brings its own Python
+# packages (packaging, for one), which pip cannot replace. With it, pip puts what it
+# needs into /usr/local next to them.
 ENV PIPX_HOME=/usr/local/pipx \
     PIPX_BIN_DIR=/usr/local/bin
 RUN python${PYTHON_VERSION} -m ensurepip --upgrade 2>/dev/null || true \
-    && python3 -m pip install --no-cache-dir --break-system-packages pipx \
+    && python3 -m pip install --no-cache-dir --break-system-packages --ignore-installed pipx \
     && pipx install uv \
     && pipx install poetry \
     && pipx install hatch
@@ -97,7 +101,7 @@ RUN python${PYTHON_VERSION} -m ensurepip --upgrade 2>/dev/null || true \
 # ("zero width for bit-field 'length'") — the container installs the package
 # through PEP 517, where the exclusion applies, and then cannot rebuild the
 # accelerator by hand.
-RUN python3 -m pip install --no-cache-dir --break-system-packages \
+RUN python3 -m pip install --no-cache-dir --break-system-packages --ignore-installed \
         "Cython>=3.0,!=3.3.0" \
         pytest \
         pytest-cov \
