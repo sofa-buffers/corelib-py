@@ -601,6 +601,8 @@ mypy --strict src/sofab
 The tests include the shared conformance vectors from `assets/`, copied from `corelib-c-cpp`;
 the run prints how many vectors and checks it executed.
 
+CI also runs the tests on a big-endian machine (s390x, emulated).
+
 ## Benchmarks
 
 ```bash
