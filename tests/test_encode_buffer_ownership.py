@@ -281,7 +281,7 @@ def test_the_in_memory_model_holds_nothing_of_the_callers_bytes(enc_cls):
     callback argument to inspect.
 
     `Encoder()` appends a long `string`/`blob` run to its result directly rather
-    than copying it through the 1 KiB scratch (stated in the README). What that
+    than copying it through the 1 KiB scratch (on purpose, for speed). What that
     must never mean is that the *caller's* buffer ends up in the result: the
     argument is copied to immutable `bytes` first, so mutating it afterwards
     cannot change `getvalue()`.

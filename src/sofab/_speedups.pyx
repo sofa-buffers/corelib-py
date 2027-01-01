@@ -1379,6 +1379,11 @@ cdef class Encoder:
             # whose sink is the result: hand it over as its own chunk instead of
             # copying it through the buffer a bufferful at a time. Draining first
             # is what keeps the wire order.
+            #
+            # This is a deliberate exception to CORELIB_PLAN S5.1.6, which wants every
+            # byte to go through the buffer. It is for speed: the copy would make a
+            # large string or blob several times slower. No buffer or sink of the
+            # caller is involved, and the bytes are the same.
             if self._cursor:
                 self._drain()
             if self._result is None:
