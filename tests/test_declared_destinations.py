@@ -30,6 +30,7 @@ destination too short — all of them reaching the implementation an
 from __future__ import annotations
 
 import array
+import sys
 
 import pytest
 from vectors import DECODER_ENGINES as DECODERS
@@ -120,7 +121,7 @@ def test_an_absent_field_leaves_its_buffer_and_its_count_alone(dec_cls, enc_cls)
     enc.flush()
     table, objs, words = _table()
     objs[1][:4] = b"keep"
-    words[8:16] = (7).to_bytes(8, "little")  # the blob's count_at slot
+    words[8:16] = (7).to_bytes(8, sys.byteorder)  # the blob's count_at slot
     dec = dec_cls(**NO_CAPS, binding=table, words=words, objects=objs)
     assert dec.feed(enc.getvalue()) is Status.COMPLETE
     assert bytes(objs[1][:4]) == b"keep"
