@@ -163,6 +163,27 @@ jobs:
           SOFAB_REQUIRE_ENGINE: python
         run: pytest
 
+  # Floats and the native engine's block copies depend on the byte order. All other
+  # jobs run on little-endian machines.
+  big-endian:
+    name: Big endian (s390x)
+    needs: [lint]
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - uses: docker/setup-qemu-action@v4
+        with:
+          platforms: linux/s390x
+      - name: Test both engines
+        run: |
+          docker run --rm --platform linux/s390x -v "$PWD:/src" -w /src python:3.14 sh -ec '
+            python -c "import sys; assert sys.byteorder == \"big\""
+            pip install -q -e . pytest
+            SOFAB_REQUIRE_ENGINE=native pytest -q
+            SOFAB_PUREPYTHON=1 SOFAB_REQUIRE_ENGINE=python pytest -q
+          '
+
   build-floor:
     name: Test (oldest build tools)
     needs: [lint]
