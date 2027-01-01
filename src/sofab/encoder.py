@@ -620,6 +620,11 @@ class Encoder:
             # passes a fresh, immutable ``bytes`` (an encoded ``str``, a copied
             # blob, a packed float array), so the result may keep it as-is, and
             # draining first is what keeps the wire order.
+            #
+            # This is a deliberate exception to CORELIB_PLAN §5.1.6, which wants every
+            # byte to go through the buffer. It is for speed: the copy would make a
+            # large string or blob several times slower. No buffer or sink of the
+            # caller is involved, and the bytes are the same.
             if self._cursor:
                 self._drain()
             if self._result is None:
